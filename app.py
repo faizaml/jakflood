@@ -58,6 +58,11 @@ _ASSET_LOCK = threading.Lock()
 _GEOJSON_CACHE: dict[str, Any] | None = None
 _MODEL_BUNDLE: dict[str, Any] | None = None
 _BASE_ROWS_CACHE: list[dict[str, Any]] | None = None
+_KECAMATAN_CACHE: list[dict[str, Any]] | None = None
+
+_RAINFALL_CACHE_LOCK = threading.Lock()
+_RAINFALL_MAP_CACHE: dict[str, dict[str, float]] | None = None
+_RAINFALL_CACHE_TS: float = 0.0
 
 _CACHE_LOCK = threading.Lock()
 _REALTIME_RECORDS_CACHE: list[dict[str, Any]] | None = None
@@ -327,30 +332,43 @@ def _extract_lat_lng(props: dict[str, Any], geometry: dict[str, Any] | None) -> 
     return -6.2, 106.85
 
 
-def _fetch_point_rainfall(lat: float = -6.2088, lng: float = 106.8456) -> dict[str, float]:
-    """Ambil curah hujan terkini & akumulasi 3j/6j/24j dari Open-Meteo secara cepat."""
-    params = urlencode(
+def _get_kecamatan_points() -> list[dict[str, Any]]:
+    """Kelompokkan 267 kelurahan menjadi ~44 titik kecamatan berdasarkan 3 segmen pertama kode."""
+    global _KECAMATAN_CACHE
+    with _ASSET_LOCK:
+        if _KECAMATAN_CACHE is not None:
+            return _KECAMATAN_CACHE
+
+    base_rows = _get_base_kelurahan_rows()
+    grouped: dict[str, list[tuple[float, float]]] = {}
+    for row in base_rows:
+        parts = str(row["code"]).split(".")
+        kec_code = ".".join(parts[:3]) if len(parts) >= 3 else str(row["code"])
+        grouped.setdefault(kec_code, []).append(
+            (float(row["centroid_lat"]), float(row["centroid_lng"]))
+        )
+
+    points = [
         {
-            "latitude": round(lat, 4),
-            "longitude": round(lng, 4),
-            "current": "precipitation,rain",
-            "hourly": "precipitation,rain",
-            "past_hours": 24,
-            "forecast_hours": 1,
-            "timezone": "Asia/Jakarta",
+            "kec_code": kec_code,
+            "lat": sum(c[0] for c in coords) / len(coords),
+            "lng": sum(c[1] for c in coords) / len(coords),
         }
-    )
-    url = f"{OPEN_METEO_URL}?{params}"
-    req = Request(url, headers={"User-Agent": "jakflood-app/1.2"})
+        for kec_code, coords in sorted(grouped.items())
+    ]
 
-    with urlopen(req, timeout=6) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+    with _ASSET_LOCK:
+        if _KECAMATAN_CACHE is None and points:
+            _KECAMATAN_CACHE = points
+        return _KECAMATAN_CACHE or points
 
-    current = payload.get("current") or {}
+
+def _extract_rainfall_metrics(point_payload: dict[str, Any]) -> dict[str, float]:
+    current = point_payload.get("current") or {}
     precip_now = float(current.get("precipitation") or 0.0)
     rain_now = float(current.get("rain") or precip_now)
 
-    hourly = payload.get("hourly") or {}
+    hourly = point_payload.get("hourly") or {}
     hourly_precip_raw = hourly.get("precipitation") or []
     vals = [float(v) for v in hourly_precip_raw if v is not None]
 
@@ -372,20 +390,84 @@ def _fetch_point_rainfall(lat: float = -6.2088, lng: float = 106.8456) -> dict[s
     }
 
 
-def fetch_latest_rainfall_dki() -> dict[str, dict[str, float]]:
-    """Ambil data hujan real-time untuk seluruh kelurahan dari 1 titik referensi DKI Jakarta."""
-    base_rain = _fetch_point_rainfall(-6.2088, 106.8456)
-    rainfall_by_code: dict[str, dict[str, float]] = {}
+def _fetch_batch_rainfall(batch_points: list[dict[str, Any]]) -> list[tuple[float, float, dict[str, float]]]:
+    """Ambil data hujan Open-Meteo untuk satu batch koordinat kecamatan dalam 1 request."""
+    params = urlencode(
+        {
+            "latitude": ",".join(f"{pt['lat']:.4f}" for pt in batch_points),
+            "longitude": ",".join(f"{pt['lng']:.4f}" for pt in batch_points),
+            "current": "precipitation,rain",
+            "hourly": "precipitation,rain",
+            "past_hours": 24,
+            "forecast_hours": 1,
+            "timezone": "Asia/Jakarta",
+        }
+    )
+    url = f"{OPEN_METEO_URL}?{params}"
+    req = Request(url, headers={"User-Agent": "jakflood-app/1.3"})
 
-    for feat in _get_geojson().get("features", []):
-        props = feat.get("properties") or {}
-        code = str(props.get("code") or "")
-        if not code:
+    with urlopen(req, timeout=6) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    items = payload if isinstance(payload, list) else [payload]
+    results: list[tuple[float, float, dict[str, float]]] = []
+    for idx, pt in enumerate(batch_points):
+        if idx >= len(items) or not isinstance(items[idx], dict):
             continue
-        rainfall_by_code[code] = dict(base_rain)
+        results.append((float(pt["lat"]), float(pt["lng"]), _extract_rainfall_metrics(items[idx])))
+    return results
 
-    if not rainfall_by_code:
-        raise RuntimeError("Tidak ada data curah hujan yang berhasil diambil dari Open-Meteo")
+
+def fetch_latest_rainfall_dki(force_refresh: bool = False) -> dict[str, dict[str, float]]:
+    """Ambil data hujan real-time per kecamatan (~44 titik) secara batch dengan cache & fallback."""
+    global _RAINFALL_MAP_CACHE, _RAINFALL_CACHE_TS
+
+    now_ts = time.time()
+    with _RAINFALL_CACHE_LOCK:
+        if (
+            not force_refresh
+            and _RAINFALL_MAP_CACHE is not None
+            and (now_ts - _RAINFALL_CACHE_TS) < CACHE_TTL_SECONDS
+        ):
+            return {k: dict(v) for k, v in _RAINFALL_MAP_CACHE.items()}
+
+    kec_points = _get_kecamatan_points()
+    base_rows = _get_base_kelurahan_rows()
+    if not kec_points or not base_rows:
+        raise RuntimeError("Data kecamatan/kelurahan tidak tersedia")
+
+    succeeded_points: list[tuple[float, float, dict[str, float]]] = []
+    batch_size = 22
+    for start in range(0, len(kec_points), batch_size):
+        batch = kec_points[start : start + batch_size]
+        try:
+            succeeded_points.extend(_fetch_batch_rainfall(batch))
+        except Exception as exc:
+            print(f"[jakflood] Batch Open-Meteo {start}..{start + len(batch)} gagal:", repr(exc))
+
+    if not succeeded_points:
+        with _RAINFALL_CACHE_LOCK:
+            if _RAINFALL_MAP_CACHE is not None:
+                print("[jakflood] Semua batch gagal, menggunakan cache hujan terakhir.")
+                return {k: dict(v) for k, v in _RAINFALL_MAP_CACHE.items()}
+        raise RuntimeError("Seluruh batch curah hujan Open-Meteo gagal diambil")
+
+    # Petakan setiap kelurahan ke titik kecamatan terdekat yang berhasil diambil
+    kel_lats = np.array([float(r["centroid_lat"]) for r in base_rows], dtype=float)[:, None]
+    kel_lngs = np.array([float(r["centroid_lng"]) for r in base_rows], dtype=float)[:, None]
+    kec_lats = np.array([pt[0] for pt in succeeded_points], dtype=float)[None, :]
+    kec_lngs = np.array([pt[1] for pt in succeeded_points], dtype=float)[None, :]
+
+    nearest_idx = np.argmin((kel_lats - kec_lats) ** 2 + (kel_lngs - kec_lngs) ** 2, axis=1)
+
+    rainfall_by_code: dict[str, dict[str, float]] = {}
+    for i, row in enumerate(base_rows):
+        matched_metrics = succeeded_points[int(nearest_idx[i])][2]
+        rainfall_by_code[row["code"]] = dict(matched_metrics)
+
+    with _RAINFALL_CACHE_LOCK:
+        _RAINFALL_MAP_CACHE = {k: dict(v) for k, v in rainfall_by_code.items()}
+        _RAINFALL_CACHE_TS = time.time()
 
     return rainfall_by_code
 
@@ -455,7 +537,7 @@ def _get_or_refresh_realtime_records(force_refresh: bool = False) -> tuple[list[
         records: list[dict[str, Any]] = []
 
         try:
-            rainfall_map = fetch_latest_rainfall_dki()
+            rainfall_map = fetch_latest_rainfall_dki(force_refresh=force_refresh)
             now_str = _now_wib_str()
             records = _predict_records_from_rainfall(rainfall_map, now_str)
             if records:
@@ -466,6 +548,8 @@ def _get_or_refresh_realtime_records(force_refresh: bool = False) -> tuple[list[
             records = []
 
         if not records:
+            if _REALTIME_RECORDS_CACHE is not None:
+                return _REALTIME_RECORDS_CACHE, False
             records = _load_realtime_records_from_disk()
             if records:
                 fallback_time = _now_wib_str()
@@ -515,6 +599,7 @@ def _compute_summary(records: list[dict[str, Any]]) -> dict[str, int]:
 
 def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: bool) -> dict[str, Any]:
     pred_by_code = {str(item["code"]): item for item in realtime_records}
+    base_by_code = {str(row["code"]): row for row in _get_base_kelurahan_rows()}
     merged_features: list[dict[str, Any]] = []
     forecast_time = ""
 
@@ -522,6 +607,7 @@ def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: b
         props = dict(feat.get("properties", {}))
         code = str(props.get("code", ""))
         pred = pred_by_code.get(code, {})
+        base = base_by_code.get(code, {})
 
         if not forecast_time and pred.get("forecast_time"):
             forecast_time = str(pred["forecast_time"])
@@ -532,11 +618,16 @@ def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: b
             "name": props.get("name") or pred.get("name", "Tidak diketahui"),
             "region": _resolve_region(code),
             "centroid_lat": float(
-                pred.get("centroid_lat", props.get("centroid_lat", -6.2))
+                pred.get("centroid_lat", base.get("centroid_lat", props.get("centroid_lat", -6.2)))
             ),
             "centroid_lng": float(
-                pred.get("centroid_lng", props.get("centroid_lng", 106.85))
+                pred.get("centroid_lng", base.get("centroid_lng", props.get("centroid_lng", 106.85)))
             ),
+            "elevation_m": round(_safe_float(pred.get("elevation_m", base.get("elevation_m")), 0.0), 2),
+            "area_km2": round(_safe_float(pred.get("area_km2", base.get("area_km2")), 1.0), 4),
+            "perimeter_km": round(_safe_float(pred.get("perimeter_km", base.get("perimeter_km")), 4.0), 4),
+            "region_code": _safe_int(pred.get("region_code", base.get("region_code")), _parse_region_code(code)),
+            "is_island": _safe_int(pred.get("is_island", base.get("is_island")), 1 if code.startswith("31.01") else 0),
             "forecast_time": str(pred.get("forecast_time", "")),
             "precipitation": round(float(pred.get("precipitation", 0.0)), 2),
             "rain_sum_3h": round(float(pred.get("rain_sum_3h", 0.0)), 2),
@@ -634,6 +725,10 @@ def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
                 "centroid_lat": row["centroid_lat"],
                 "centroid_lng": row["centroid_lng"],
                 "elevation_m": round(float(row["elevation_m"]), 2),
+                "area_km2": round(float(row["area_km2"]), 4),
+                "perimeter_km": round(float(row["perimeter_km"]), 4),
+                "region_code": int(row["region_code"]),
+                "is_island": int(row["is_island"]),
                 "forecast_time": now_wib,
                 "precipitation": precip,
                 "rain_sum_3h": rain_3h,

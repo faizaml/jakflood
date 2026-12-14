@@ -249,6 +249,21 @@
             </div>
           </div>
 
+          <div class="physical-grid" aria-label="Atribut fisik wilayah kelurahan">
+            <div class="physical-box">
+              <span class="physical-label">Ketinggian</span>
+              <strong class="physical-value tabular-nums" id="detailElevation">— m</strong>
+            </div>
+            <div class="physical-box">
+              <span class="physical-label">Luas Wilayah</span>
+              <strong class="physical-value tabular-nums" id="detailArea">— km&sup2;</strong>
+            </div>
+            <div class="physical-box">
+              <span class="physical-label">Kode Wilayah</span>
+              <strong class="physical-value physical-code tabular-nums" id="detailCode">—</strong>
+            </div>
+          </div>
+
           <p class="detail-summary" id="detailSummary">
             Memuat ringkasan kondisi curah hujan dan prediksi risiko kelurahan...
           </p>
@@ -368,6 +383,10 @@
             </div>
           </form>
 
+          <p class="sim-note">
+            <strong>Catatan metodologi:</strong> Slider dan preset menerapkan skenario hujan yang sama rata ke seluruh 267 kelurahan. Model dilatih tanpa bobot buatan dan belum memakai label riwayat banjir historis.
+          </p>
+
           <!-- Mini Trend Chart -->
           <div class="trend-card">
             <div class="trend-header">
@@ -421,15 +440,17 @@
             dan menjaga keseimbangan deteksi kelas risiko.
           </p>
 
-          <h3 class="about-subhead">7 Fitur Input Model:</h3>
+          <h3 class="about-subhead">12 Fitur Input Model:</h3>
           <ul class="feature-list">
             <li><span class="feat-dot"></span><code>precipitation</code> — Curah hujan saat ini 1 jam (mm)</li>
             <li><span class="feat-dot"></span><code>rain</code> — Presipitasi hujan cair per jam (mm)</li>
             <li><span class="feat-dot"></span><code>rain_sum_3h</code> — Akumulasi hujan 3 jam (mm)</li>
             <li><span class="feat-dot"></span><code>rain_sum_6h</code> — Akumulasi hujan 6 jam (mm)</li>
             <li><span class="feat-dot"></span><code>rain_sum_24h</code> — Akumulasi hujan 24 jam (mm)</li>
-            <li><span class="feat-dot"></span><code>centroid_lat</code> — Lintang centroid kelurahan</li>
-            <li><span class="feat-dot"></span><code>centroid_lng</code> — Bujur centroid kelurahan</li>
+            <li><span class="feat-dot"></span><code>centroid_lat</code> &amp; <code>centroid_lng</code> — Koordinat centroid kelurahan</li>
+            <li><span class="feat-dot"></span><code>elevation_m</code> — Elevasi DEM wilayah (meter)</li>
+            <li><span class="feat-dot"></span><code>area_km2</code> &amp; <code>perimeter_km</code> — Luas (km&sup2;) &amp; keliling poligon (km)</li>
+            <li><span class="feat-dot"></span><code>region_code</code> &amp; <code>is_island</code> — Kode wilayah &amp; status kepulauan</li>
           </ul>
         </article>
 

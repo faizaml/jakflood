@@ -58,6 +58,9 @@
     metric3h: document.getElementById("metric3h"),
     metric6h: document.getElementById("metric6h"),
     metric24h: document.getElementById("metric24h"),
+    detailElevation: document.getElementById("detailElevation"),
+    detailArea: document.getElementById("detailArea"),
+    detailCode: document.getElementById("detailCode"),
     detailSummary: document.getElementById("detailSummary"),
     searchInput: document.getElementById("kelurahanSearch"),
     searchResults: document.getElementById("searchResults"),
@@ -530,6 +533,22 @@
     el.metric3h.textContent = `${Number(props.rain_sum_3h).toFixed(1)} mm`;
     el.metric6h.textContent = `${Number(props.rain_sum_6h).toFixed(1)} mm`;
     el.metric24h.textContent = `${Number(props.rain_sum_24h).toFixed(1)} mm`;
+
+    if (el.detailElevation) {
+      el.detailElevation.textContent =
+        props.elevation_m !== undefined && props.elevation_m !== null
+          ? `${Number(props.elevation_m).toFixed(1)} m`
+          : "— m";
+    }
+    if (el.detailArea) {
+      el.detailArea.textContent =
+        props.area_km2 !== undefined && props.area_km2 !== null
+          ? `${Number(props.area_km2).toFixed(2)} km²`
+          : "— km²";
+    }
+    if (el.detailCode) {
+      el.detailCode.textContent = props.code || "—";
+    }
 
     el.detailSummary.textContent = buildStatusSummary(props);
 
