@@ -1,11 +1,14 @@
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+os.environ.setdefault("JOBLIB_TEMP_FOLDER", "/tmp")
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
@@ -52,6 +55,7 @@ OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 _ASSET_LOCK = threading.Lock()
 _GEOJSON_CACHE: dict[str, Any] | None = None
 _MODEL_BUNDLE: dict[str, Any] | None = None
+_BASE_ROWS_CACHE: list[dict[str, Any]] | None = None
 
 _CACHE_LOCK = threading.Lock()
 _REALTIME_RECORDS_CACHE: list[dict[str, Any]] | None = None
@@ -95,7 +99,14 @@ def _save_realtime_records_to_disk(records: list[dict[str, Any]]) -> None:
 def _load_model_bundle() -> dict[str, Any]:
     if not MODEL_PATH.exists():
         raise FileNotFoundError(f"Model tidak ditemukan: {MODEL_PATH}")
-    return joblib.load(MODEL_PATH)
+    bundle = joblib.load(MODEL_PATH)
+    model = bundle.get("model")
+    if model is not None:
+        if hasattr(model, "n_jobs"):
+            model.n_jobs = 1
+        if hasattr(model, "verbose"):
+            model.verbose = 0
+    return bundle
 
 
 def _get_geojson() -> dict[str, Any]:
@@ -112,6 +123,110 @@ def _get_model_bundle() -> dict[str, Any]:
         if _MODEL_BUNDLE is None:
             _MODEL_BUNDLE = _load_model_bundle()
         return _MODEL_BUNDLE
+
+
+def _get_base_kelurahan_rows() -> list[dict[str, Any]]:
+    global _BASE_ROWS_CACHE
+    with _ASSET_LOCK:
+        if _BASE_ROWS_CACHE is not None:
+            return _BASE_ROWS_CACHE
+
+    rows: list[dict[str, Any]] = []
+    try:
+        features = _get_geojson().get("features", [])
+        for feat in features:
+            props = feat.get("properties") or {}
+            code = str(props.get("code") or "")
+            if not code:
+                continue
+            lat, lng = _extract_lat_lng(props, feat.get("geometry"))
+            rows.append(
+                {
+                    "code": code,
+                    "name": str(props.get("name") or "Tidak diketahui"),
+                    "region": _resolve_region(code),
+                    "centroid_lat": lat,
+                    "centroid_lng": lng,
+                }
+            )
+    except Exception as exc:
+        print("[jakflood] Gagal memuat GeoJSON untuk base kelurahan:", repr(exc))
+
+    if not rows:
+        for item in _load_realtime_records_from_disk():
+            code = str(item.get("code") or "")
+            if not code:
+                continue
+            rows.append(
+                {
+                    "code": code,
+                    "name": str(item.get("name") or "Tidak diketahui"),
+                    "region": _resolve_region(code),
+                    "centroid_lat": float(item.get("centroid_lat", -6.2)),
+                    "centroid_lng": float(item.get("centroid_lng", 106.85)),
+                }
+            )
+
+    with _ASSET_LOCK:
+        if _BASE_ROWS_CACHE is None and rows:
+            _BASE_ROWS_CACHE = rows
+        return _BASE_ROWS_CACHE or rows
+
+
+def _fallback_predict_arrays(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Fallback deterministik berbasis aturan curah hujan bila model joblib gagal dijalankan."""
+    p1 = pd.to_numeric(df["precipitation"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    r3 = pd.to_numeric(df["rain_sum_3h"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    r24 = pd.to_numeric(df["rain_sum_24h"], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    lats = pd.to_numeric(df["centroid_lat"], errors="coerce").fillna(-6.2).to_numpy(dtype=float)
+
+    high_mask = (r24 >= 100.0) | (r3 >= 50.0) | (p1 >= 20.0)
+    warn_mask = (r24 >= 50.0) | (r3 >= 20.0) | (p1 >= 5.0)
+    preds = np.select([high_mask, warn_mask], [2, 1], default=0).astype(int)
+
+    intensity = np.maximum.reduce([p1 / 25.0, r3 / 60.0, r24 / 120.0])
+    spatial_offset = np.clip((-lats - 6.15) * 0.08, -0.03, 0.04)
+    scores = np.where(
+        preds == 2,
+        np.clip(0.72 + 0.25 * np.clip((intensity - 0.8), 0.0, 1.0) + spatial_offset, 0.68, 0.99),
+        np.where(
+            preds == 1,
+            np.clip(0.45 + 0.22 * np.clip(intensity, 0.0, 1.0) + spatial_offset, 0.35, 0.67),
+            np.clip(0.32 * np.clip(intensity, 0.0, 1.0) + np.maximum(0.0, spatial_offset * 0.5), 0.0, 0.34),
+        ),
+    )
+    return preds, np.round(scores, 4)
+
+
+def _predict_arrays_with_fallback(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Jalankan inferensi RandomForest hemat memori (n_jobs=1), dengan fallback aman jika gagal."""
+    try:
+        model_bundle = _get_model_bundle()
+        model = model_bundle["model"]
+        features = model_bundle["features"]
+
+        for col in features:
+            if col not in df.columns:
+                df[col] = 0.0
+
+        X = df[features]
+        with joblib.parallel_backend("threading", n_jobs=1):
+            probs = model.predict_proba(X)
+
+        classes = np.asarray(model.classes_)
+        preds = classes[np.argmax(probs, axis=1)].astype(int)
+        class_list = classes.tolist()
+        idx_1 = class_list.index(1) if 1 in class_list else None
+        idx_2 = class_list.index(2) if 2 in class_list else None
+
+        p1 = probs[:, idx_1] if idx_1 is not None else np.zeros(len(df))
+        p2 = probs[:, idx_2] if idx_2 is not None else np.zeros(len(df))
+        scores = np.round(np.clip(0.5 * p1 + 1.0 * p2, 0.0, 1.0), 4)
+        return preds, scores, False
+    except Exception as exc:
+        print("[jakflood] Fallback prediksi digunakan:", repr(exc))
+        preds, scores = _fallback_predict_arrays(df)
+        return preds, scores, True
 
 
 def _extract_lat_lng(props: dict[str, Any], geometry: dict[str, Any] | None) -> tuple[float, float]:
@@ -215,20 +330,14 @@ def _predict_records_from_rainfall(
     rainfall_by_code: dict[str, dict[str, float]],
     forecast_time_str: str,
 ) -> list[dict[str, Any]]:
-    model_bundle = _get_model_bundle()
-    model = model_bundle["model"]
-    features = model_bundle["features"]
+    base_rows = _get_base_kelurahan_rows()
+    if not base_rows:
+        return []
 
     rows: list[dict[str, Any]] = []
-    for feat in _get_geojson().get("features", []):
-        props = feat.get("properties") or {}
-        code = str(props.get("code") or "")
-        if not code:
-            continue
-
-        lat, lng = _extract_lat_lng(props, feat.get("geometry"))
+    for base in base_rows:
+        code = base["code"]
         rain_info = rainfall_by_code.get(code, {})
-
         precip = round(float(rain_info.get("precipitation", 0.0)), 2)
         rain_val = round(float(rain_info.get("rain", precip)), 2)
         rain_3h = round(float(rain_info.get("rain_sum_3h", precip)), 2)
@@ -237,11 +346,7 @@ def _predict_records_from_rainfall(
 
         rows.append(
             {
-                "code": code,
-                "name": str(props.get("name") or "Tidak diketahui"),
-                "region": _resolve_region(code),
-                "centroid_lat": lat,
-                "centroid_lng": lng,
+                **base,
                 "forecast_time": forecast_time_str,
                 "precipitation": precip,
                 "rain": rain_val,
@@ -251,25 +356,8 @@ def _predict_records_from_rainfall(
             }
         )
 
-    if not rows:
-        return []
-
     df = pd.DataFrame(rows)
-    for col in features:
-        if col not in df.columns:
-            df[col] = 0.0
-
-    X = df[features]
-    preds = model.predict(X)
-    probs = model.predict_proba(X)
-
-    class_list = list(model.classes_)
-    idx_1 = class_list.index(1) if 1 in class_list else None
-    idx_2 = class_list.index(2) if 2 in class_list else None
-
-    p1 = probs[:, idx_1] if idx_1 is not None else np.zeros(len(df))
-    p2 = probs[:, idx_2] if idx_2 is not None else np.zeros(len(df))
-    risk_scores = np.round(np.clip(0.5 * p1 + 1.0 * p2, 0.0, 1.0), 4)
+    preds, risk_scores, _ = _predict_arrays_with_fallback(df)
 
     records: list[dict[str, Any]] = []
     for i, row in enumerate(rows):
@@ -441,24 +529,7 @@ def refresh_realtime_data() -> dict[str, Any]:
 
 @app.post("/api/simulate")
 def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
-    model_bundle = _get_model_bundle()
-    model = model_bundle["model"]
-    features = model_bundle["features"]
-
-    base_rows = []
-    for feat in _get_geojson().get("features", []):
-        props = feat.get("properties", {})
-        code = str(props.get("code", ""))
-        base_rows.append(
-            {
-                "code": code,
-                "name": str(props.get("name", "Tidak diketahui")),
-                "region": _resolve_region(code),
-                "centroid_lat": float(props.get("centroid_lat", -6.2)),
-                "centroid_lng": float(props.get("centroid_lng", 106.85)),
-            }
-        )
-
+    base_rows = _get_base_kelurahan_rows()
     if not base_rows:
         raise HTTPException(status_code=500, detail="Data kelurahan kosong")
 
@@ -467,24 +538,19 @@ def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
     rain_24h = round(float(payload.rain_sum_24h), 2)
     rain_6h = round(rain_3h + 0.22 * max(0.0, rain_24h - rain_3h), 2)
 
-    df = pd.DataFrame(base_rows)
-    df["precipitation"] = precip
-    df["rain"] = precip
-    df["rain_sum_3h"] = rain_3h
-    df["rain_sum_6h"] = rain_6h
-    df["rain_sum_24h"] = rain_24h
+    df = pd.DataFrame(
+        {
+            "centroid_lat": [row["centroid_lat"] for row in base_rows],
+            "centroid_lng": [row["centroid_lng"] for row in base_rows],
+            "precipitation": precip,
+            "rain": precip,
+            "rain_sum_3h": rain_3h,
+            "rain_sum_6h": rain_6h,
+            "rain_sum_24h": rain_24h,
+        }
+    )
 
-    X = df[features]
-    preds = model.predict(X)
-    probs = model.predict_proba(X)
-
-    class_list = list(model.classes_)
-    idx_1 = class_list.index(1) if 1 in class_list else None
-    idx_2 = class_list.index(2) if 2 in class_list else None
-
-    p1 = probs[:, idx_1] if idx_1 is not None else np.zeros(len(df))
-    p2 = probs[:, idx_2] if idx_2 is not None else np.zeros(len(df))
-    risk_scores = np.round(np.clip(0.5 * p1 + 1.0 * p2, 0.0, 1.0), 4)
+    preds, risk_scores, used_fallback = _predict_arrays_with_fallback(df)
 
     now_wib = _now_wib_str()
     predictions: list[dict[str, Any]] = []
@@ -514,6 +580,7 @@ def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
     return {
         "mode": "simulation",
         "forecast_time": now_wib,
+        "used_fallback": used_fallback,
         "inputs": {
             "precipitation": precip,
             "rain_sum_3h": rain_3h,
