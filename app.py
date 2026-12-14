@@ -15,7 +15,17 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
 
-BASE_DIR = Path(__file__).resolve().parent
+def _resolve_base_dir() -> Path:
+    here = Path(__file__).resolve().parent
+    if (here / "models" / "flood_model.joblib").exists() and (here / "static" / "index.html").exists():
+        return here
+    cwd = Path.cwd().resolve()
+    if (cwd / "models" / "flood_model.joblib").exists() and (cwd / "static" / "index.html").exists():
+        return cwd
+    return here
+
+
+BASE_DIR = _resolve_base_dir()
 DATA_RAW_DIR = BASE_DIR / "data" / "raw"
 DATA_PROCESSED_DIR = BASE_DIR / "data" / "processed"
 MODELS_DIR = BASE_DIR / "models"
@@ -38,6 +48,10 @@ REGION_PREFIX_MAP = {
 WIB_TZ = timezone(timedelta(hours=7))
 CACHE_TTL_SECONDS = 600  # 10 menit
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+_ASSET_LOCK = threading.Lock()
+_GEOJSON_CACHE: dict[str, Any] | None = None
+_MODEL_BUNDLE: dict[str, Any] | None = None
 
 _CACHE_LOCK = threading.Lock()
 _REALTIME_RECORDS_CACHE: list[dict[str, Any]] | None = None
@@ -82,6 +96,22 @@ def _load_model_bundle() -> dict[str, Any]:
     if not MODEL_PATH.exists():
         raise FileNotFoundError(f"Model tidak ditemukan: {MODEL_PATH}")
     return joblib.load(MODEL_PATH)
+
+
+def _get_geojson() -> dict[str, Any]:
+    global _GEOJSON_CACHE
+    with _ASSET_LOCK:
+        if _GEOJSON_CACHE is None:
+            _GEOJSON_CACHE = _load_geojson()
+        return _GEOJSON_CACHE
+
+
+def _get_model_bundle() -> dict[str, Any]:
+    global _MODEL_BUNDLE
+    with _ASSET_LOCK:
+        if _MODEL_BUNDLE is None:
+            _MODEL_BUNDLE = _load_model_bundle()
+        return _MODEL_BUNDLE
 
 
 def _extract_lat_lng(props: dict[str, Any], geometry: dict[str, Any] | None) -> tuple[float, float]:
@@ -168,7 +198,7 @@ def fetch_latest_rainfall_dki() -> dict[str, dict[str, float]]:
     base_rain = _fetch_point_rainfall(-6.2088, 106.8456)
     rainfall_by_code: dict[str, dict[str, float]] = {}
 
-    for feat in GEOJSON_CACHE.get("features", []):
+    for feat in _get_geojson().get("features", []):
         props = feat.get("properties") or {}
         code = str(props.get("code") or "")
         if not code:
@@ -185,11 +215,12 @@ def _predict_records_from_rainfall(
     rainfall_by_code: dict[str, dict[str, float]],
     forecast_time_str: str,
 ) -> list[dict[str, Any]]:
-    model = MODEL_BUNDLE["model"]
-    features = MODEL_BUNDLE["features"]
+    model_bundle = _get_model_bundle()
+    model = model_bundle["model"]
+    features = model_bundle["features"]
 
     rows: list[dict[str, Any]] = []
-    for feat in GEOJSON_CACHE.get("features", []):
+    for feat in _get_geojson().get("features", []):
         props = feat.get("properties") or {}
         code = str(props.get("code") or "")
         if not code:
@@ -302,16 +333,14 @@ def _get_or_refresh_realtime_records(force_refresh: bool = False) -> tuple[list[
         return _REALTIME_RECORDS_CACHE or [], refreshed_live
 
 
-GEOJSON_CACHE = _load_geojson()
-MODEL_BUNDLE = _load_model_bundle()
-
 app = FastAPI(
     title="jakflood API",
     description="API Prediksi Risiko Banjir Tingkat Kelurahan DKI Jakarta",
     version="1.2.0",
 )
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+if STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 class SimulationRequest(BaseModel):
@@ -337,7 +366,7 @@ def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: b
     merged_features: list[dict[str, Any]] = []
     forecast_time = ""
 
-    for feat in GEOJSON_CACHE.get("features", []):
+    for feat in _get_geojson().get("features", []):
         props = dict(feat.get("properties", {}))
         code = str(props.get("code", ""))
         pred = pred_by_code.get(code, {})
@@ -412,11 +441,12 @@ def refresh_realtime_data() -> dict[str, Any]:
 
 @app.post("/api/simulate")
 def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
-    model = MODEL_BUNDLE["model"]
-    features = MODEL_BUNDLE["features"]
+    model_bundle = _get_model_bundle()
+    model = model_bundle["model"]
+    features = model_bundle["features"]
 
     base_rows = []
-    for feat in GEOJSON_CACHE.get("features", []):
+    for feat in _get_geojson().get("features", []):
         props = feat.get("properties", {})
         code = str(props.get("code", ""))
         base_rows.append(
