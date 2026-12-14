@@ -1,0 +1,495 @@
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import threading
+import time
+from typing import Any
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+import joblib
+import numpy as np
+import pandas as pd
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_RAW_DIR = BASE_DIR / "data" / "raw"
+DATA_PROCESSED_DIR = BASE_DIR / "data" / "processed"
+MODELS_DIR = BASE_DIR / "models"
+STATIC_DIR = BASE_DIR / "static"
+
+GEOJSON_PATH = DATA_RAW_DIR / "jakarta_kelurahan.geojson"
+REALTIME_JSON_PATH = DATA_PROCESSED_DIR / "realtime_flood_prediction.json"
+MODEL_PATH = MODELS_DIR / "flood_model.joblib"
+
+RISK_LABEL_MAP = {0: "Aman", 1: "Waspada", 2: "Tinggi"}
+REGION_PREFIX_MAP = {
+    "31.01": "Kepulauan Seribu",
+    "31.71": "Jakarta Pusat",
+    "31.72": "Jakarta Utara",
+    "31.73": "Jakarta Barat",
+    "31.74": "Jakarta Selatan",
+    "31.75": "Jakarta Timur",
+}
+
+WIB_TZ = timezone(timedelta(hours=7))
+CACHE_TTL_SECONDS = 600  # 10 menit
+OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
+
+_CACHE_LOCK = threading.Lock()
+_REALTIME_RECORDS_CACHE: list[dict[str, Any]] | None = None
+_LAST_UPDATED_TS: float = 0.0
+_LAST_UPDATED_LABEL: str = ""
+
+
+def _now_wib_str() -> str:
+    return datetime.now(WIB_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _resolve_region(code: str) -> str:
+    prefix = ".".join(str(code).split(".")[:2])
+    return REGION_PREFIX_MAP.get(prefix, "DKI Jakarta")
+
+
+def _load_geojson() -> dict[str, Any]:
+    if not GEOJSON_PATH.exists():
+        raise FileNotFoundError(f"GeoJSON tidak ditemukan: {GEOJSON_PATH}")
+    with GEOJSON_PATH.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _load_realtime_records_from_disk() -> list[dict[str, Any]]:
+    if not REALTIME_JSON_PATH.exists():
+        return []
+    with REALTIME_JSON_PATH.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    return data if isinstance(data, list) else []
+
+
+def _save_realtime_records_to_disk(records: list[dict[str, Any]]) -> None:
+    try:
+        REALTIME_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with REALTIME_JSON_PATH.open("w", encoding="utf-8") as f:
+            json.dump(records, f, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def _load_model_bundle() -> dict[str, Any]:
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(f"Model tidak ditemukan: {MODEL_PATH}")
+    return joblib.load(MODEL_PATH)
+
+
+def _extract_lat_lng(props: dict[str, Any], geometry: dict[str, Any] | None) -> tuple[float, float]:
+    raw_lat = props.get("centroid_lat")
+    raw_lng = props.get("centroid_lng")
+
+    try:
+        if raw_lat is not None and raw_lng is not None:
+            return float(raw_lat), float(raw_lng)
+    except (TypeError, ValueError):
+        pass
+
+    coords: list[tuple[float, float]] = []
+    geom = geometry or {}
+    gtype = geom.get("type")
+    gcoords = geom.get("coordinates")
+
+    def _collect(node: Any) -> None:
+        if isinstance(node, (list, tuple)) and len(node) >= 2:
+            if isinstance(node[0], (int, float)) and isinstance(node[1], (int, float)):
+                coords.append((float(node[1]), float(node[0])))
+                return
+            for item in node:
+                _collect(item)
+
+    if gtype in ("Polygon", "MultiPolygon") and gcoords:
+        _collect(gcoords)
+
+    if coords:
+        avg_lat = sum(c[0] for c in coords) / len(coords)
+        avg_lng = sum(c[1] for c in coords) / len(coords)
+        return avg_lat, avg_lng
+
+    return -6.2, 106.85
+
+
+def _fetch_point_rainfall(lat: float = -6.2088, lng: float = 106.8456) -> dict[str, float]:
+    """Ambil curah hujan terkini & akumulasi 3j/6j/24j dari Open-Meteo secara cepat."""
+    params = urlencode(
+        {
+            "latitude": round(lat, 4),
+            "longitude": round(lng, 4),
+            "current": "precipitation,rain",
+            "hourly": "precipitation,rain",
+            "past_hours": 24,
+            "forecast_hours": 1,
+            "timezone": "Asia/Jakarta",
+        }
+    )
+    url = f"{OPEN_METEO_URL}?{params}"
+    req = Request(url, headers={"User-Agent": "jakflood-app/1.2"})
+
+    with urlopen(req, timeout=6) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    current = payload.get("current") or {}
+    precip_now = float(current.get("precipitation") or 0.0)
+    rain_now = float(current.get("rain") or precip_now)
+
+    hourly = payload.get("hourly") or {}
+    hourly_precip_raw = hourly.get("precipitation") or []
+    vals = [float(v) for v in hourly_precip_raw if v is not None]
+
+    if vals:
+        rain_3h = sum(vals[-3:])
+        rain_6h = sum(vals[-6:])
+        rain_24h = sum(vals[-24:])
+    else:
+        rain_3h = precip_now * 3.0
+        rain_6h = precip_now * 6.0
+        rain_24h = precip_now * 24.0
+
+    return {
+        "precipitation": round(max(0.0, precip_now), 2),
+        "rain": round(max(0.0, rain_now), 2),
+        "rain_sum_3h": round(max(0.0, rain_3h), 2),
+        "rain_sum_6h": round(max(0.0, rain_6h), 2),
+        "rain_sum_24h": round(max(0.0, rain_24h), 2),
+    }
+
+
+def fetch_latest_rainfall_dki() -> dict[str, dict[str, float]]:
+    """Ambil data hujan real-time untuk seluruh kelurahan dari 1 titik referensi DKI Jakarta."""
+    base_rain = _fetch_point_rainfall(-6.2088, 106.8456)
+    rainfall_by_code: dict[str, dict[str, float]] = {}
+
+    for feat in GEOJSON_CACHE.get("features", []):
+        props = feat.get("properties") or {}
+        code = str(props.get("code") or "")
+        if not code:
+            continue
+        rainfall_by_code[code] = dict(base_rain)
+
+    if not rainfall_by_code:
+        raise RuntimeError("Tidak ada data curah hujan yang berhasil diambil dari Open-Meteo")
+
+    return rainfall_by_code
+
+
+def _predict_records_from_rainfall(
+    rainfall_by_code: dict[str, dict[str, float]],
+    forecast_time_str: str,
+) -> list[dict[str, Any]]:
+    model = MODEL_BUNDLE["model"]
+    features = MODEL_BUNDLE["features"]
+
+    rows: list[dict[str, Any]] = []
+    for feat in GEOJSON_CACHE.get("features", []):
+        props = feat.get("properties") or {}
+        code = str(props.get("code") or "")
+        if not code:
+            continue
+
+        lat, lng = _extract_lat_lng(props, feat.get("geometry"))
+        rain_info = rainfall_by_code.get(code, {})
+
+        precip = round(float(rain_info.get("precipitation", 0.0)), 2)
+        rain_val = round(float(rain_info.get("rain", precip)), 2)
+        rain_3h = round(float(rain_info.get("rain_sum_3h", precip)), 2)
+        rain_6h = round(float(rain_info.get("rain_sum_6h", rain_3h)), 2)
+        rain_24h = round(float(rain_info.get("rain_sum_24h", rain_6h)), 2)
+
+        rows.append(
+            {
+                "code": code,
+                "name": str(props.get("name") or "Tidak diketahui"),
+                "region": _resolve_region(code),
+                "centroid_lat": lat,
+                "centroid_lng": lng,
+                "forecast_time": forecast_time_str,
+                "precipitation": precip,
+                "rain": rain_val,
+                "rain_sum_3h": rain_3h,
+                "rain_sum_6h": rain_6h,
+                "rain_sum_24h": rain_24h,
+            }
+        )
+
+    if not rows:
+        return []
+
+    df = pd.DataFrame(rows)
+    for col in features:
+        if col not in df.columns:
+            df[col] = 0.0
+
+    X = df[features]
+    preds = model.predict(X)
+    probs = model.predict_proba(X)
+
+    class_list = list(model.classes_)
+    idx_1 = class_list.index(1) if 1 in class_list else None
+    idx_2 = class_list.index(2) if 2 in class_list else None
+
+    p1 = probs[:, idx_1] if idx_1 is not None else np.zeros(len(df))
+    p2 = probs[:, idx_2] if idx_2 is not None else np.zeros(len(df))
+    risk_scores = np.round(np.clip(0.5 * p1 + 1.0 * p2, 0.0, 1.0), 4)
+
+    records: list[dict[str, Any]] = []
+    for i, row in enumerate(rows):
+        risk_level = int(preds[i])
+        records.append(
+            {
+                **row,
+                "risk_level": risk_level,
+                "risk_label": RISK_LABEL_MAP.get(risk_level, "Aman"),
+                "risk_score": float(risk_scores[i]),
+            }
+        )
+    return records
+
+
+def _get_or_refresh_realtime_records(force_refresh: bool = False) -> tuple[list[dict[str, Any]], bool]:
+    """Mengembalikan (records, refreshed_from_live_source)."""
+    global _REALTIME_RECORDS_CACHE, _LAST_UPDATED_TS, _LAST_UPDATED_LABEL
+
+    with _CACHE_LOCK:
+        now_ts = time.time()
+        cache_valid = (
+            not force_refresh
+            and _REALTIME_RECORDS_CACHE is not None
+            and (now_ts - _LAST_UPDATED_TS) < CACHE_TTL_SECONDS
+        )
+        if cache_valid:
+            return _REALTIME_RECORDS_CACHE, False
+
+        refreshed_live = False
+        records: list[dict[str, Any]] = []
+
+        try:
+            rainfall_map = fetch_latest_rainfall_dki()
+            now_str = _now_wib_str()
+            records = _predict_records_from_rainfall(rainfall_map, now_str)
+            if records:
+                refreshed_live = True
+                _save_realtime_records_to_disk(records)
+        except Exception as exc:
+            print("[jakflood] Gagal live fetch Open-Meteo / prediksi:", repr(exc))
+            records = []
+
+        if not records:
+            records = _load_realtime_records_from_disk()
+            if records:
+                fallback_time = _now_wib_str()
+                records = [{**r, "forecast_time": fallback_time} for r in records]
+
+        if _REALTIME_RECORDS_CACHE is None and not records:
+            raise FileNotFoundError(
+                f"Prediksi real-time tidak ditemukan: {REALTIME_JSON_PATH}"
+            )
+
+        if records:
+            _REALTIME_RECORDS_CACHE = records
+            _LAST_UPDATED_TS = now_ts
+            first_ft = str(records[0].get("forecast_time") or "")
+            _LAST_UPDATED_LABEL = first_ft or _now_wib_str()
+
+        return _REALTIME_RECORDS_CACHE or [], refreshed_live
+
+
+GEOJSON_CACHE = _load_geojson()
+MODEL_BUNDLE = _load_model_bundle()
+
+app = FastAPI(
+    title="jakflood API",
+    description="API Prediksi Risiko Banjir Tingkat Kelurahan DKI Jakarta",
+    version="1.2.0",
+)
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+class SimulationRequest(BaseModel):
+    precipitation: float = Field(..., ge=0.0, le=200.0, description="Curah hujan 1 jam (mm)")
+    rain_sum_3h: float = Field(..., ge=0.0, le=500.0, description="Akumulasi hujan 3 jam (mm)")
+    rain_sum_24h: float = Field(..., ge=0.0, le=1000.0, description="Akumulasi hujan 24 jam (mm)")
+
+
+def _compute_summary(records: list[dict[str, Any]]) -> dict[str, int]:
+    aman = sum(1 for r in records if int(r.get("risk_level", 0)) == 0)
+    waspada = sum(1 for r in records if int(r.get("risk_level", 0)) == 1)
+    tinggi = sum(1 for r in records if int(r.get("risk_level", 0)) == 2)
+    return {
+        "total": len(records),
+        "aman": aman,
+        "waspada": waspada,
+        "tinggi": tinggi,
+    }
+
+
+def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: bool) -> dict[str, Any]:
+    pred_by_code = {str(item["code"]): item for item in realtime_records}
+    merged_features: list[dict[str, Any]] = []
+    forecast_time = ""
+
+    for feat in GEOJSON_CACHE.get("features", []):
+        props = dict(feat.get("properties", {}))
+        code = str(props.get("code", ""))
+        pred = pred_by_code.get(code, {})
+
+        if not forecast_time and pred.get("forecast_time"):
+            forecast_time = str(pred["forecast_time"])
+
+        risk_level = int(pred.get("risk_level", 0))
+        merged_props = {
+            "code": code,
+            "name": props.get("name") or pred.get("name", "Tidak diketahui"),
+            "region": _resolve_region(code),
+            "centroid_lat": float(
+                pred.get("centroid_lat", props.get("centroid_lat", -6.2))
+            ),
+            "centroid_lng": float(
+                pred.get("centroid_lng", props.get("centroid_lng", 106.85))
+            ),
+            "forecast_time": str(pred.get("forecast_time", "")),
+            "precipitation": round(float(pred.get("precipitation", 0.0)), 2),
+            "rain_sum_3h": round(float(pred.get("rain_sum_3h", 0.0)), 2),
+            "rain_sum_6h": round(float(pred.get("rain_sum_6h", 0.0)), 2),
+            "rain_sum_24h": round(float(pred.get("rain_sum_24h", 0.0)), 2),
+            "risk_level": risk_level,
+            "risk_label": str(pred.get("risk_label", RISK_LABEL_MAP.get(risk_level, "Aman"))),
+            "risk_score": round(float(pred.get("risk_score", 0.0)), 4),
+        }
+
+        merged_features.append(
+            {
+                "type": "Feature",
+                "properties": merged_props,
+                "geometry": feat.get("geometry"),
+            }
+        )
+
+    summary = _compute_summary([f["properties"] for f in merged_features])
+
+    return {
+        "type": "FeatureCollection",
+        "metadata": {
+            "mode": "realtime",
+            "forecast_time": forecast_time or _LAST_UPDATED_LABEL,
+            "live_refreshed": live_refreshed,
+            "cache_ttl_seconds": CACHE_TTL_SECONDS,
+            "summary": summary,
+            "model_version": "RandomForest Baseline v1.1",
+        },
+        "features": merged_features,
+    }
+
+
+@app.get("/")
+def serve_index() -> FileResponse:
+    index_path = STATIC_DIR / "index.html"
+    if not index_path.exists():
+        raise HTTPException(status_code=404, detail="static/index.html tidak ditemukan")
+    return FileResponse(index_path)
+
+
+@app.get("/api/map-data")
+def get_map_data() -> dict[str, Any]:
+    records, live_refreshed = _get_or_refresh_realtime_records(force_refresh=False)
+    return _build_map_payload(records, live_refreshed=live_refreshed)
+
+
+@app.post("/api/refresh-realtime")
+def refresh_realtime_data() -> dict[str, Any]:
+    records, live_refreshed = _get_or_refresh_realtime_records(force_refresh=True)
+    return _build_map_payload(records, live_refreshed=live_refreshed)
+
+
+@app.post("/api/simulate")
+def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
+    model = MODEL_BUNDLE["model"]
+    features = MODEL_BUNDLE["features"]
+
+    base_rows = []
+    for feat in GEOJSON_CACHE.get("features", []):
+        props = feat.get("properties", {})
+        code = str(props.get("code", ""))
+        base_rows.append(
+            {
+                "code": code,
+                "name": str(props.get("name", "Tidak diketahui")),
+                "region": _resolve_region(code),
+                "centroid_lat": float(props.get("centroid_lat", -6.2)),
+                "centroid_lng": float(props.get("centroid_lng", 106.85)),
+            }
+        )
+
+    if not base_rows:
+        raise HTTPException(status_code=500, detail="Data kelurahan kosong")
+
+    precip = round(float(payload.precipitation), 2)
+    rain_3h = round(float(payload.rain_sum_3h), 2)
+    rain_24h = round(float(payload.rain_sum_24h), 2)
+    rain_6h = round(rain_3h + 0.22 * max(0.0, rain_24h - rain_3h), 2)
+
+    df = pd.DataFrame(base_rows)
+    df["precipitation"] = precip
+    df["rain"] = precip
+    df["rain_sum_3h"] = rain_3h
+    df["rain_sum_6h"] = rain_6h
+    df["rain_sum_24h"] = rain_24h
+
+    X = df[features]
+    preds = model.predict(X)
+    probs = model.predict_proba(X)
+
+    class_list = list(model.classes_)
+    idx_1 = class_list.index(1) if 1 in class_list else None
+    idx_2 = class_list.index(2) if 2 in class_list else None
+
+    p1 = probs[:, idx_1] if idx_1 is not None else np.zeros(len(df))
+    p2 = probs[:, idx_2] if idx_2 is not None else np.zeros(len(df))
+    risk_scores = np.round(np.clip(0.5 * p1 + 1.0 * p2, 0.0, 1.0), 4)
+
+    now_wib = _now_wib_str()
+    predictions: list[dict[str, Any]] = []
+
+    for i, row in enumerate(base_rows):
+        risk_level = int(preds[i])
+        predictions.append(
+            {
+                "code": row["code"],
+                "name": row["name"],
+                "region": row["region"],
+                "centroid_lat": row["centroid_lat"],
+                "centroid_lng": row["centroid_lng"],
+                "forecast_time": now_wib,
+                "precipitation": precip,
+                "rain_sum_3h": rain_3h,
+                "rain_sum_6h": rain_6h,
+                "rain_sum_24h": rain_24h,
+                "risk_level": risk_level,
+                "risk_label": RISK_LABEL_MAP.get(risk_level, "Aman"),
+                "risk_score": float(risk_scores[i]),
+            }
+        )
+
+    summary = _compute_summary(predictions)
+
+    return {
+        "mode": "simulation",
+        "forecast_time": now_wib,
+        "inputs": {
+            "precipitation": precip,
+            "rain_sum_3h": rain_3h,
+            "rain_sum_6h": rain_6h,
+            "rain_sum_24h": rain_24h,
+        },
+        "summary": summary,
+        "predictions": predictions,
+    }

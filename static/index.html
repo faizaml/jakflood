@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="id" data-theme="rain">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>jakflood — Prediksi Risiko Banjir DKI Jakarta</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+    crossorigin=""
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Dynamic Atmospheric Background -->
+  <div class="bg-atmosphere" aria-hidden="true">
+    <div class="bg-rain-layer">
+      <div class="bg-rain-gradient"></div>
+      <div class="bg-rain-image"></div>
+      <div class="bg-rain-mist bg-rain-mist-1"></div>
+      <div class="bg-rain-mist bg-rain-mist-2"></div>
+      <div class="bg-rain-ambient"></div>
+      <div class="bg-water-streaks"></div>
+      <canvas id="rainCanvas" class="rain-canvas"></canvas>
+      <div class="rain-ripples">
+        <span class="ripple ripple-1"></span>
+        <span class="ripple ripple-2"></span>
+        <span class="ripple ripple-3"></span>
+      </div>
+    </div>
+
+    <div class="bg-sunny-layer">
+      <div class="bg-sunny-gradient"></div>
+      <div class="sun-orb">
+        <span class="sun-halo"></span>
+        <span class="sun-rays"></span>
+        <span class="sun-core"></span>
+      </div>
+      <div class="sun-clouds">
+        <div class="cloud cloud-1">
+          <svg class="cloud-shape" viewBox="0 0 220 90" fill="none">
+            <path d="M36 74H182C198.6 74 212 61.5 212 46C212 31.6 200.4 19.7 185.6 18.2C180.5 7.4 169.3 0 156.2 0C143.6 0 132.7 6.9 127.2 17.1C122.3 13.9 116.4 12 110 12C94.9 12 82.4 22.7 79.6 36.8C76.2 35.6 72.5 35 68.7 35C52.9 35 40 46.8 39.1 61.7C26.5 62.6 16 72.1 16 84H36V74Z" fill="#DCEEFB" fill-opacity="0.72"/>
+            <path d="M34 68H180C196.6 68 210 56 210 41.2C210 27.5 198.4 16.2 183.6 14.8C178.5 4.5 167.3 0 154.2 0C141.6 0 130.7 6.5 125.2 16.2C120.3 13.1 114.4 11.4 108 11.4C92.9 11.4 80.4 21.6 77.6 35C74.2 33.9 70.5 33.3 66.7 33.3C49.7 33.3 36 45.9 36 61.5C23.5 62.2 14 70.4 14 78H34V68Z" fill="#FFFFFF" fill-opacity="0.95"/>
+          </svg>
+        </div>
+        <div class="cloud cloud-2">
+          <svg class="cloud-shape" viewBox="0 0 240 96" fill="none">
+            <path d="M34 80H202C220.2 80 235 66.6 235 50C235 34.8 222.5 22.3 206.4 20.4C199.7 8.2 186.4 0 171 0C156.2 0 143.3 7.6 136.6 19C130.9 15.2 124 13 116.5 13C99.5 13 85.4 24.8 82.1 40.3C78 38.8 73.6 38 69 38C50.2 38 35 52.1 35 69.5C21.2 70.5 10 80.2 10 88H34V80Z" fill="#D5ECFB" fill-opacity="0.74"/>
+            <path d="M32 74H200C218.2 74 233 61.1 233 45.2C233 30.6 220.5 18.6 204.4 16.8C197.7 5.2 184.4 0 169 0C154.2 0 141.3 7.2 134.6 18C128.9 14.4 122 12.3 114.5 12.3C97.5 12.3 83.4 23.6 80.1 38.3C76 36.9 71.6 36.1 67 36.1C48.2 36.1 33 49.6 33 66.2C19.5 67.1 9 75.5 9 82H32V74Z" fill="#FFFFFF" fill-opacity="0.96"/>
+          </svg>
+        </div>
+        <div class="cloud cloud-3">
+          <svg class="cloud-shape" viewBox="0 0 210 86" fill="none">
+            <path d="M28 70H178C193.5 70 206 58.6 206 44.5C206 31.4 195.2 20.6 181.3 19C175.4 8.2 163.8 1 150.4 1C137.4 1 126.1 7.7 120.3 17.8C115.2 14.5 109.1 12.6 102.5 12.6C87.4 12.6 74.9 23 72.1 36.5C68.5 35.2 64.6 34.5 60.5 34.5C44.2 34.5 31 46.6 31 61.5C19 62.4 9 70.6 9 78H28V70Z" fill="#DCEEFB" fill-opacity="0.7"/>
+            <path d="M26 65H176C191.5 65 204 54.1 204 40.6C204 28.1 193.2 17.8 179.3 16.3C173.4 6 161.8 1 148.4 1C135.4 1 124.1 7.4 118.3 17C113.2 13.8 107.1 12 100.5 12C85.4 12 72.9 21.9 70.1 34.8C66.5 33.6 62.6 32.9 58.5 32.9C42.2 32.9 29 44.5 29 58.7C17.2 59.5 8 66.8 8 73H26V65Z" fill="#FFFFFF" fill-opacity="0.93"/>
+          </svg>
+        </div>
+        <div class="cloud cloud-4">
+          <svg class="cloud-shape" viewBox="0 0 240 96" fill="none">
+            <path d="M34 80H202C220.2 80 235 66.6 235 50C235 34.8 222.5 22.3 206.4 20.4C199.7 8.2 186.4 0 171 0C156.2 0 143.3 7.6 136.6 19C130.9 15.2 124 13 116.5 13C99.5 13 85.4 24.8 82.1 40.3C78 38.8 73.6 38 69 38C50.2 38 35 52.1 35 69.5C21.2 70.5 10 80.2 10 88H34V80Z" fill="#D5ECFB" fill-opacity="0.72"/>
+            <path d="M32 74H200C218.2 74 233 61.1 233 45.2C233 30.6 220.5 18.6 204.4 16.8C197.7 5.2 184.4 0 169 0C154.2 0 141.3 7.2 134.6 18C128.9 14.4 122 12.3 114.5 12.3C97.5 12.3 83.4 23.6 80.1 38.3C76 36.9 71.6 36.1 67 36.1C48.2 36.1 33 49.6 33 66.2C19.5 67.1 9 75.5 9 82H32V74Z" fill="#FFFFFF" fill-opacity="0.94"/>
+          </svg>
+        </div>
+        <div class="cloud cloud-5">
+          <svg class="cloud-shape" viewBox="0 0 210 86" fill="none">
+            <path d="M28 70H178C193.5 70 206 58.6 206 44.5C206 31.4 195.2 20.6 181.3 19C175.4 8.2 163.8 1 150.4 1C137.4 1 126.1 7.7 120.3 17.8C115.2 14.5 109.1 12.6 102.5 12.6C87.4 12.6 74.9 23 72.1 36.5C68.5 35.2 64.6 34.5 60.5 34.5C44.2 34.5 31 46.6 31 61.5C19 62.4 9 70.6 9 78H28V70Z" fill="#DCEEFB" fill-opacity="0.68"/>
+            <path d="M26 65H176C191.5 65 204 54.1 204 40.6C204 28.1 193.2 17.8 179.3 16.3C173.4 6 161.8 1 148.4 1C135.4 1 124.1 7.4 118.3 17C113.2 13.8 107.1 12 100.5 12C85.4 12 72.9 21.9 70.1 34.8C66.5 33.6 62.6 32.9 58.5 32.9C42.2 32.9 29 44.5 29 58.7C17.2 59.5 8 66.8 8 73H26V65Z" fill="#FFFFFF" fill-opacity="0.9"/>
+          </svg>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Top Navigation Bar -->
+    <header class="topbar glass-panel">
+      <div class="topbar-left">
+        <a href="#peta" class="brand" id="brandHome" aria-label="jakflood beranda">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="22" height="22" fill="none">
+              <path
+                d="M21 5.5V18.2C21 22.8 18.1 26 13.7 26C10.5 26 8.2 24.4 7.2 21.8L10.7 20.3C11.3 21.7 12.3 22.5 13.7 22.5C15.9 22.5 17.2 21 17.2 18V5.5H21Z"
+                fill="#FFFFFF"
+              />
+              <path
+                d="M11.6 10.2C11.6 10.2 14.3 13.4 14.3 15.2C14.3 16.7 13.1 17.9 11.6 17.9C10.1 17.9 8.9 16.7 8.9 15.2C8.9 13.4 11.6 10.2 11.6 10.2Z"
+                fill="#FFFFFF"
+                fill-opacity="0.82"
+              />
+            </svg>
+          </span>
+          <span class="brand-name">jakflood</span>
+        </a>
+
+        <span class="mode-badge is-realtime" id="modeBadge">
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span id="modeBadgeText">real-time</span>
+        </span>
+
+        <span class="forecast-time tabular-nums" id="forecastTimeText">Memuat waktu...</span>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="Navigasi utama">
+        <span class="nav-active-indicator" id="navIndicator" aria-hidden="true"></span>
+        <button
+          type="button"
+          class="nav-tab is-active"
+          role="tab"
+          id="tab-peta"
+          data-tab="peta"
+          aria-selected="true"
+          aria-controls="view-dashboard"
+        >
+          Peta Risiko
+        </button>
+        <button
+          type="button"
+          class="nav-tab"
+          role="tab"
+          id="tab-simulasi"
+          data-tab="simulasi"
+          aria-selected="false"
+          aria-controls="view-dashboard"
+        >
+          Simulasi Cuaca
+        </button>
+        <button
+          type="button"
+          class="nav-tab"
+          role="tab"
+          id="tab-tentang"
+          data-tab="tentang"
+          aria-selected="false"
+          aria-controls="view-tentang"
+        >
+          Tentang
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <button
+          type="button"
+          class="btn-reset-top"
+          id="btnResetTop"
+          title="Perbarui data real-time dari Open-Meteo dan atur ulang ke kondisi saat ini"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 3-6.7L3 8" stroke-linecap="round" stroke-linejoin="round" />
+            <path d="M3 3v5h5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span id="btnResetTopText">Atur Ulang ke Real-Time</span>
+        </button>
+
+        <div class="user-chip" title="Pengguna aktif">
+          <span class="user-avatar" aria-hidden="true">F</span>
+          <span class="user-name">faizamanullah</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- View 1 & 2: Peta Risiko & Simulasi Cuaca -->
+    <main id="view-dashboard" class="dashboard-view">
+      <!-- Row 1: 4 KPI Summary Cards -->
+      <section class="kpi-grid" aria-label="Ringkasan risiko banjir DKI Jakarta">
+        <article class="kpi-card glass-panel">
+          <span class="kpi-label">Total Kelurahan</span>
+          <div class="kpi-value-row">
+            <strong class="kpi-value tabular-nums" id="kpiTotal">267</strong>
+            <span class="kpi-sub">Seluruh DKI Jakarta</span>
+          </div>
+        </article>
+
+        <article class="kpi-card glass-panel">
+          <span class="kpi-label">Aman</span>
+          <div class="kpi-value-row">
+            <strong class="kpi-value is-safe tabular-nums" id="kpiAman">0</strong>
+            <span class="kpi-sub">Risiko Rendah</span>
+          </div>
+        </article>
+
+        <article class="kpi-card glass-panel">
+          <span class="kpi-label">Waspada</span>
+          <div class="kpi-value-row">
+            <strong class="kpi-value is-warn tabular-nums" id="kpiWaspada">0</strong>
+            <span class="kpi-sub">Siaga Sedang</span>
+          </div>
+        </article>
+
+        <article class="kpi-card glass-panel">
+          <span class="kpi-label">Tinggi</span>
+          <div class="kpi-value-row">
+            <strong class="kpi-value is-high tabular-nums" id="kpiTinggi">0</strong>
+            <span class="kpi-sub">Siaga Banjir / Genangan</span>
+          </div>
+        </article>
+      </section>
+
+      <!-- Row 2: 3-Column Main Grid -->
+      <section class="main-grid">
+        <!-- Left Panel: Kelurahan Terpilih -->
+        <aside class="panel-detail glass-panel" aria-label="Detail kelurahan terpilih">
+          <div class="panel-header-small">
+            <h2 class="panel-subtitle-label">Kelurahan Terpilih</h2>
+          </div>
+
+          <div class="selected-header">
+            <h1 class="selected-name" id="detailName">Memuat...</h1>
+            <p class="selected-meta tabular-nums" id="detailMeta">DKI Jakarta</p>
+            <span class="risk-pill is-safe" id="detailBadge">Aman</span>
+          </div>
+
+          <div class="risk-score-box">
+            <div class="risk-score-top">
+              <span>Skor Risiko: <strong class="tabular-nums" id="detailScoreText">0.00</strong></span>
+            </div>
+            <div class="risk-meter-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="detailScoreBar">
+              <div class="risk-meter-fill"></div>
+              <div class="risk-meter-thumb" id="detailScoreThumb"></div>
+            </div>
+            <div class="risk-meter-scale tabular-nums">
+              <span>0.00</span>
+              <span>1.00</span>
+            </div>
+          </div>
+
+          <div class="metrics-grid">
+            <div class="metric-box">
+              <span class="metric-label">Curah Hujan (1 Jam)</span>
+              <strong class="metric-value tabular-nums" id="metric1h">0.0 mm</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Akumulasi (3 Jam)</span>
+              <strong class="metric-value tabular-nums" id="metric3h">0.0 mm</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Akumulasi (6 Jam)</span>
+              <strong class="metric-value tabular-nums" id="metric6h">0.0 mm</strong>
+            </div>
+            <div class="metric-box">
+              <span class="metric-label">Akumulasi (24 Jam)</span>
+              <strong class="metric-value tabular-nums" id="metric24h">0.0 mm</strong>
+            </div>
+          </div>
+
+          <p class="detail-summary" id="detailSummary">
+            Memuat ringkasan kondisi curah hujan dan prediksi risiko kelurahan...
+          </p>
+        </aside>
+
+        <!-- Center Panel: Interactive Leaflet Map -->
+        <section class="panel-map glass-panel" id="panelMap" aria-label="Peta interaktif 267 kelurahan DKI Jakarta">
+          <!-- Search Bar Overlay -->
+          <div class="map-search-wrap">
+            <div class="search-input-box">
+              <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="11" cy="11" r="7" />
+                <path d="M20 20l-3.5-3.5" stroke-linecap="round" />
+              </svg>
+              <input
+                type="search"
+                id="kelurahanSearch"
+                class="search-input"
+                placeholder="Cari kelurahan... (misal: Kemanggisan)"
+                autocomplete="off"
+                aria-label="Cari kelurahan di DKI Jakarta"
+              />
+            </div>
+            <ul class="search-results" id="searchResults" role="listbox" hidden></ul>
+          </div>
+
+          <!-- Leaflet Map Mount -->
+          <div id="map" class="leaflet-mount"></div>
+
+          <!-- Legend Overlay (Bottom Left) -->
+          <div class="map-legend glass-subpanel" aria-label="Legenda tingkat risiko">
+            <span class="legend-title">Risiko:</span>
+            <span class="legend-item"><i class="dot-safe"></i>Aman</span>
+            <span class="legend-item"><i class="dot-warn"></i>Waspada</span>
+            <span class="legend-item"><i class="dot-high"></i>Tinggi</span>
+          </div>
+
+          <!-- Zoom Controls Overlay (Bottom Right) -->
+          <div class="map-zoom-controls glass-subpanel">
+            <button type="button" id="btnZoomIn" class="zoom-btn" aria-label="Perbesar peta" title="Perbesar">+</button>
+            <button type="button" id="btnZoomOut" class="zoom-btn" aria-label="Perkecil peta" title="Perkecil">&minus;</button>
+            <button type="button" id="btnZoomReset" class="zoom-btn zoom-btn-fit" aria-label="Tampilkan seluruh DKI Jakarta" title="Tampilkan seluruh DKI Jakarta">⌖</button>
+          </div>
+        </section>
+
+        <!-- Right Panel: Simulasi Curah Hujan -->
+        <aside class="panel-sim glass-panel" id="panelSim" aria-label="Simulasi curah hujan">
+          <div class="sim-header">
+            <h2 class="panel-title">Simulasi Curah Hujan</h2>
+            <p class="panel-subtitle">Uji level risiko kelurahan dengan skenario hujan</p>
+          </div>
+
+          <form id="simForm" class="sim-form">
+            <!-- Slider 1h -->
+            <div class="slider-group">
+              <div class="slider-label-row">
+                <label for="slider1h">Curah Hujan (1 Jam)</label>
+                <span class="slider-readout tabular-nums" id="val1h">0 mm</span>
+              </div>
+              <input type="range" id="slider1h" class="rain-slider" min="0" max="50" step="1" value="0" />
+              <div class="slider-bounds tabular-nums">
+                <span>0</span>
+                <span>0 – 50 mm</span>
+              </div>
+            </div>
+
+            <!-- Slider 3h -->
+            <div class="slider-group">
+              <div class="slider-label-row">
+                <label for="slider3h">Akumulasi (3 Jam)</label>
+                <span class="slider-readout tabular-nums" id="val3h">0 mm</span>
+              </div>
+              <input type="range" id="slider3h" class="rain-slider" min="0" max="100" step="1" value="0" />
+              <div class="slider-bounds tabular-nums">
+                <span>0</span>
+                <span>0 – 100 mm</span>
+              </div>
+            </div>
+
+            <!-- Slider 24h -->
+            <div class="slider-group">
+              <div class="slider-label-row">
+                <label for="slider24h">Akumulasi (24 Jam)</label>
+                <span class="slider-readout tabular-nums" id="val24h">0 mm</span>
+              </div>
+              <input type="range" id="slider24h" class="rain-slider" min="0" max="250" step="1" value="0" />
+              <div class="slider-bounds tabular-nums">
+                <span>0</span>
+                <span>0 – 250 mm</span>
+              </div>
+            </div>
+
+            <!-- 4 Quick Presets -->
+            <div class="preset-grid" role="group" aria-label="Preset skenario hujan">
+              <button type="button" class="preset-btn" data-preset="cerah" data-p1="0" data-p3="0" data-p24="0">
+                Cerah
+              </button>
+              <button type="button" class="preset-btn" data-preset="ringan" data-p1="4" data-p3="12" data-p24="32">
+                Hujan Ringan
+              </button>
+              <button type="button" class="preset-btn" data-preset="lebat" data-p1="15" data-p3="42" data-p24="85">
+                Hujan Lebat
+              </button>
+              <button type="button" class="preset-btn" data-preset="ekstrem" data-p1="28" data-p3="64" data-p24="146">
+                Ekstrem / Banjir
+              </button>
+            </div>
+
+            <!-- Action Buttons -->
+            <div class="sim-actions">
+              <button type="submit" class="btn-primary-sim" id="btnSimulate">
+                Simulasikan Risiko
+              </button>
+              <button type="button" class="btn-secondary-sim" id="btnResetPanel">
+                Reset ke Kondisi Saat Ini
+              </button>
+            </div>
+          </form>
+
+          <!-- Mini Trend Chart -->
+          <div class="trend-card">
+            <div class="trend-header">
+              <span>Tren Curah Hujan (24 Jam Terakhir)</span>
+              <span class="trend-peak tabular-nums" id="trendPeakText">0.0 mm/j</span>
+            </div>
+            <svg id="trendChart" class="trend-svg" viewBox="0 0 280 76" preserveAspectRatio="none" aria-label="Grafik tren curah hujan 24 jam terakhir">
+              <defs>
+                <linearGradient id="trendAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#63B8D5" stop-opacity="0.48" />
+                  <stop offset="100%" stop-color="#63B8D5" stop-opacity="0.02" />
+                </linearGradient>
+              </defs>
+              <path id="trendAreaPath" d="" fill="url(#trendAreaGrad)" />
+              <path id="trendLinePath" d="" fill="none" stroke="#63B8D5" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <div class="trend-axis tabular-nums">
+              <span>-24j</span>
+              <span>-12j</span>
+              <span>-6j</span>
+              <span>Kini</span>
+            </div>
+          </div>
+        </aside>
+      </section>
+    </main>
+
+    <!-- View 3: Tentang jakflood -->
+    <main id="view-tentang" class="about-view" hidden>
+      <section class="about-hero glass-panel">
+        <h1 class="about-title">Tentang jakflood</h1>
+        <p class="about-subtitle">
+          Sistem Prediksi Risiko Banjir Tingkat Kelurahan Berbasis Machine Learning di DKI Jakarta
+        </p>
+        <p class="about-desc">
+          jakflood adalah platform prediksi risiko genangan dan banjir real-time untuk 267 kelurahan di DKI Jakarta,
+          menggabungkan data cuaca historis, prakiraan cuaca jam-an, dan pemodelan machine learning untuk
+          memberikan gambaran dini potensi kerawanan wilayah.
+        </p>
+      </section>
+
+      <section class="about-grid">
+        <!-- Card 1: Metodologi -->
+        <article class="about-card glass-panel">
+          <h2 class="about-card-title">Metodologi &amp; Pemodelan AI</h2>
+          <p class="about-highlight">Algoritma: <strong>RandomForest Classifier</strong></p>
+          <p class="about-text">
+            Data latih menggunakan data reanalisis presipitasi per jam (2025–2026), dievaluasi menggunakan
+            metode <strong>Time-Based Split</strong> (80% training kronologis awal, 20% testing periode akhir)
+            serta <code>class_weight="balanced"</code> untuk mencegah kebocoran data (<em>data leakage</em>)
+            dan menjaga keseimbangan deteksi kelas risiko.
+          </p>
+
+          <h3 class="about-subhead">7 Fitur Input Model:</h3>
+          <ul class="feature-list">
+            <li><span class="feat-dot"></span><code>precipitation</code> — Curah hujan saat ini 1 jam (mm)</li>
+            <li><span class="feat-dot"></span><code>rain</code> — Presipitasi hujan cair per jam (mm)</li>
+            <li><span class="feat-dot"></span><code>rain_sum_3h</code> — Akumulasi hujan 3 jam (mm)</li>
+            <li><span class="feat-dot"></span><code>rain_sum_6h</code> — Akumulasi hujan 6 jam (mm)</li>
+            <li><span class="feat-dot"></span><code>rain_sum_24h</code> — Akumulasi hujan 24 jam (mm)</li>
+            <li><span class="feat-dot"></span><code>centroid_lat</code> — Lintang centroid kelurahan</li>
+            <li><span class="feat-dot"></span><code>centroid_lng</code> — Bujur centroid kelurahan</li>
+          </ul>
+        </article>
+
+        <!-- Card 2: Klasifikasi Risiko -->
+        <article class="about-card glass-panel">
+          <h2 class="about-card-title">Klasifikasi Tingkat Risiko</h2>
+
+          <div class="tier-list">
+            <div class="tier-box">
+              <span class="risk-pill is-safe">Aman</span>
+              <p>
+                Curah hujan akumulatif &lt; 50 mm dalam 24 jam, &lt; 20 mm dalam 3 jam, dan &lt; 5 mm/jam.
+                Kondisi normal tanpa genangan berarti.
+              </p>
+            </div>
+            <div class="tier-box">
+              <span class="risk-pill is-warn">Waspada</span>
+              <p>
+                Curah hujan 5–20 mm dalam 1 jam, 20–50 mm dalam 3 jam, atau 50–100 mm dalam 24 jam.
+                Potensi genangan lokal di area rawan.
+              </p>
+            </div>
+            <div class="tier-box">
+              <span class="risk-pill is-high">Tinggi</span>
+              <p>
+                Curah hujan &ge; 20 mm dalam 1 jam, &ge; 50 mm dalam 3 jam, atau &ge; 100 mm dalam 24 jam.
+                Risiko banjir dan genangan signifikan.
+              </p>
+            </div>
+          </div>
+
+          <div class="tier-example-bar">
+            <div class="risk-score-top">
+              <span>Contoh Skor Risiko: <strong class="tabular-nums">0.58</strong></span>
+            </div>
+            <div class="risk-meter-track">
+              <div class="risk-meter-fill"></div>
+              <div class="risk-meter-thumb" style="left: 58%;"></div>
+            </div>
+            <div class="risk-meter-scale tabular-nums">
+              <span>0.00</span>
+              <span>1.00</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- Card 3: Sumber Data & Disclaimer -->
+        <article class="about-card glass-panel">
+          <h2 class="about-card-title">Sumber Data &amp; Integrasi</h2>
+
+          <ul class="source-list">
+            <li>
+              <strong>Open-Meteo API</strong>
+              <span>Prakiraan cuaca &amp; presipitasi jam-an real-time per titik grid DKI Jakarta</span>
+            </li>
+            <li>
+              <strong>Badan Pusat Statistik / Pemprov DKI</strong>
+              <span>Batas administratif 267 kelurahan DKI Jakarta (GeoJSON)</span>
+            </li>
+            <li>
+              <strong>Historical Reanalysis (2025–2026)</strong>
+              <span>Data historis curah hujan akumulatif untuk pelatihan model</span>
+            </li>
+          </ul>
+
+          <div class="disclaimer-box">
+            <h3>Catatan &amp; Disclaimer Demo</h3>
+            <ul>
+              <li>
+                Model ini dikembangkan sebagai prototipe/MVP prediksi berbasis curah hujan. Dalam kondisi
+                nyata, banjir juga dipengaruhi oleh elevasi (DEM), kapasitas drainase, pasang air laut (rob),
+                dan debit sungai hulu.
+              </li>
+              <li>
+                Prakiraan bersifat indikatif berdasarkan pembaruan data cuaca dan skenario simulasi yang dipilih.
+              </li>
+            </ul>
+          </div>
+        </article>
+      </section>
+    </main>
+
+    <!-- Bottom Status Footer -->
+    <footer class="bottom-bar">
+      <div class="weather-status" id="weatherStatusFooter">
+        <span class="weather-icon" id="weatherIcon" aria-hidden="true">☁</span>
+        <span id="weatherStatusText" class="tabular-nums">Memuat kondisi cuaca...</span>
+      </div>
+      <div class="footer-meta tabular-nums" id="footerMetaText">
+        Versi Model: RandomForest Baseline v1.1 &nbsp;|&nbsp; Total Wilayah: 267 Kelurahan &nbsp;|&nbsp; Data Real-Time
+      </div>
+    </footer>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+    crossorigin=""
+  ></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
