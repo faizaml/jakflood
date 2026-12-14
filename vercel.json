@@ -11,6 +11,7 @@
           "static/**",
           "models/flood_model.joblib",
           "data/raw/jakarta_kelurahan.geojson",
+          "data/processed/master_kelurahan_dki.csv",
           "data/processed/realtime_flood_prediction.json"
         ]
       }

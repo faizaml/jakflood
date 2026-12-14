@@ -1,3 +1,4 @@
+import csv
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -35,6 +36,7 @@ MODELS_DIR = BASE_DIR / "models"
 STATIC_DIR = BASE_DIR / "static"
 
 GEOJSON_PATH = DATA_RAW_DIR / "jakarta_kelurahan.geojson"
+MASTER_KEL_PATH = DATA_PROCESSED_DIR / "master_kelurahan_dki.csv"
 REALTIME_JSON_PATH = DATA_PROCESSED_DIR / "realtime_flood_prediction.json"
 MODEL_PATH = MODELS_DIR / "flood_model.joblib"
 
@@ -70,6 +72,53 @@ def _now_wib_str() -> str:
 def _resolve_region(code: str) -> str:
     prefix = ".".join(str(code).split(".")[:2])
     return REGION_PREFIX_MAP.get(prefix, "DKI Jakarta")
+
+
+def _parse_region_code(code: str) -> int:
+    parts = str(code).strip().split(".")
+    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+        return int(f"{parts[0]}{parts[1]}")
+    return 3171
+
+
+def _safe_float(value: Any, default: float) -> float:
+    try:
+        parsed = float(value)
+        return parsed if np.isfinite(parsed) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_int(value: Any, default: int) -> int:
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default
+
+
+def _load_master_kelurahan_map() -> dict[str, dict[str, Any]]:
+    if not MASTER_KEL_PATH.exists():
+        return {}
+    mapping: dict[str, dict[str, Any]] = {}
+    try:
+        with MASTER_KEL_PATH.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                code = str(row.get("code") or "").strip()
+                if not code:
+                    continue
+                mapping[code] = {
+                    "centroid_lat": _safe_float(row.get("centroid_lat"), -6.2),
+                    "centroid_lng": _safe_float(row.get("centroid_lng"), 106.85),
+                    "elevation_m": _safe_float(row.get("elevation_m"), 0.0),
+                    "area_km2": _safe_float(row.get("area_km2"), 1.0),
+                    "perimeter_km": _safe_float(row.get("perimeter_km"), 4.0),
+                    "region_code": _safe_int(row.get("region_code"), _parse_region_code(code)),
+                    "is_island": _safe_int(row.get("is_island"), 1 if code.startswith("31.01") else 0),
+                }
+    except Exception as exc:
+        print("[jakflood] Gagal memuat master_kelurahan_dki.csv:", repr(exc))
+    return mapping
 
 
 def _load_geojson() -> dict[str, Any]:
@@ -131,22 +180,29 @@ def _get_base_kelurahan_rows() -> list[dict[str, Any]]:
         if _BASE_ROWS_CACHE is not None:
             return _BASE_ROWS_CACHE
 
+    master_map = _load_master_kelurahan_map()
     rows: list[dict[str, Any]] = []
     try:
         features = _get_geojson().get("features", [])
         for feat in features:
             props = feat.get("properties") or {}
-            code = str(props.get("code") or "")
+            code = str(props.get("code") or "").strip()
             if not code:
                 continue
             lat, lng = _extract_lat_lng(props, feat.get("geometry"))
+            static_info = master_map.get(code, {})
             rows.append(
                 {
                     "code": code,
                     "name": str(props.get("name") or "Tidak diketahui"),
                     "region": _resolve_region(code),
-                    "centroid_lat": lat,
-                    "centroid_lng": lng,
+                    "centroid_lat": static_info.get("centroid_lat", lat),
+                    "centroid_lng": static_info.get("centroid_lng", lng),
+                    "elevation_m": static_info.get("elevation_m", 0.0),
+                    "area_km2": static_info.get("area_km2", 1.0),
+                    "perimeter_km": static_info.get("perimeter_km", 4.0),
+                    "region_code": static_info.get("region_code", _parse_region_code(code)),
+                    "is_island": static_info.get("is_island", 1 if code.startswith("31.01") else 0),
                 }
             )
     except Exception as exc:
@@ -154,16 +210,22 @@ def _get_base_kelurahan_rows() -> list[dict[str, Any]]:
 
     if not rows:
         for item in _load_realtime_records_from_disk():
-            code = str(item.get("code") or "")
+            code = str(item.get("code") or "").strip()
             if not code:
                 continue
+            static_info = master_map.get(code, {})
             rows.append(
                 {
                     "code": code,
                     "name": str(item.get("name") or "Tidak diketahui"),
                     "region": _resolve_region(code),
-                    "centroid_lat": float(item.get("centroid_lat", -6.2)),
-                    "centroid_lng": float(item.get("centroid_lng", 106.85)),
+                    "centroid_lat": static_info.get("centroid_lat", _safe_float(item.get("centroid_lat"), -6.2)),
+                    "centroid_lng": static_info.get("centroid_lng", _safe_float(item.get("centroid_lng"), 106.85)),
+                    "elevation_m": static_info.get("elevation_m", _safe_float(item.get("elevation_m"), 0.0)),
+                    "area_km2": static_info.get("area_km2", 1.0),
+                    "perimeter_km": static_info.get("perimeter_km", 4.0),
+                    "region_code": static_info.get("region_code", _parse_region_code(code)),
+                    "is_island": static_info.get("is_island", 1 if code.startswith("31.01") else 0),
                 }
             )
 
@@ -208,6 +270,8 @@ def _predict_arrays_with_fallback(df: pd.DataFrame) -> tuple[np.ndarray, np.ndar
         for col in features:
             if col not in df.columns:
                 df[col] = 0.0
+            else:
+                df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
         X = df[features]
         with joblib.parallel_backend("threading", n_jobs=1):
@@ -542,6 +606,11 @@ def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
         {
             "centroid_lat": [row["centroid_lat"] for row in base_rows],
             "centroid_lng": [row["centroid_lng"] for row in base_rows],
+            "elevation_m": [row["elevation_m"] for row in base_rows],
+            "area_km2": [row["area_km2"] for row in base_rows],
+            "perimeter_km": [row["perimeter_km"] for row in base_rows],
+            "region_code": [row["region_code"] for row in base_rows],
+            "is_island": [row["is_island"] for row in base_rows],
             "precipitation": precip,
             "rain": precip,
             "rain_sum_3h": rain_3h,
@@ -564,6 +633,7 @@ def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
                 "region": row["region"],
                 "centroid_lat": row["centroid_lat"],
                 "centroid_lng": row["centroid_lng"],
+                "elevation_m": round(float(row["elevation_m"]), 2),
                 "forecast_time": now_wib,
                 "precipitation": precip,
                 "rain_sum_3h": rain_3h,
