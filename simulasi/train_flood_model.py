@@ -333,9 +333,9 @@ def train_model(flood_history_path: str | None = None, n_jobs: int = 1) -> None:
         y_train, y_test = df["risk_level"].iloc[:split_idx], df["risk_level"].iloc[split_idx:]
 
     model = RandomForestClassifier(
-        n_estimators=100,
-        max_depth=12,
-        min_samples_leaf=2,
+        n_estimators=50,
+        max_depth=8,
+        min_samples_leaf=5,
         class_weight="balanced",
         random_state=42,
         n_jobs=n_jobs,
@@ -353,8 +353,9 @@ def train_model(flood_history_path: str | None = None, n_jobs: int = 1) -> None:
     print("Feature importances:", importances)
 
     MODEL_OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"model": model, "features": features}, MODEL_OUT_PATH)
-    print("Model berhasil diperbarui di:", MODEL_OUT_PATH)
+    joblib.dump({"model": model, "features": features}, MODEL_OUT_PATH, compress=3)
+    size_mb = MODEL_OUT_PATH.stat().st_size / (1024 * 1024)
+    print(f"Model berhasil diperbarui di: {MODEL_OUT_PATH} ({size_mb:.2f} MB)")
 
 
 def main() -> None:
