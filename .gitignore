@@ -11,6 +11,7 @@ env/
 .env.*
 .DS_Store
 .vercel/
+*.bak
 
 # Large offline training / intermediate CSV datasets (keep runtime GeoJSON, JSON & model)
 data/processed/dki_rainfall_features.csv
