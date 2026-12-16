@@ -352,6 +352,9 @@ def train_model(flood_history_path: str | None = None, n_jobs: int = 1) -> None:
     importances = dict(zip(features, [round(float(val), 4) for val in model.feature_importances_]))
     print("Feature importances:", importances)
 
+    if hasattr(model, "_sample_weight"):
+        del model._sample_weight
+
     MODEL_OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump({"model": model, "features": features}, MODEL_OUT_PATH, compress=3)
     size_mb = MODEL_OUT_PATH.stat().st_size / (1024 * 1024)

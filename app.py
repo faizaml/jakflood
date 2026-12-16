@@ -3,8 +3,10 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
+import traceback
 from typing import Any
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -18,27 +20,47 @@ import joblib
 import numpy as np
 import pandas as pd
 from pydantic import BaseModel, Field
+import sklearn
+
+
+def _candidate_roots() -> list[Path]:
+    raw_candidates = [
+        Path(__file__).resolve().parent,
+        Path.cwd().resolve(),
+        Path(__file__).resolve().parent.parent,
+    ]
+    roots: list[Path] = []
+    for root in raw_candidates:
+        if root not in roots:
+            roots.append(root)
+    return roots
+
 
 def _resolve_base_dir() -> Path:
-    here = Path(__file__).resolve().parent
-    if (here / "models" / "flood_model.joblib").exists() and (here / "static" / "index.html").exists():
-        return here
-    cwd = Path.cwd().resolve()
-    if (cwd / "models" / "flood_model.joblib").exists() and (cwd / "static" / "index.html").exists():
-        return cwd
-    return here
+    candidates = _candidate_roots()
+    for root in candidates:
+        if (root / "models" / "flood_model.joblib").exists() and (root / "static" / "index.html").exists():
+            return root
+    for root in candidates:
+        if (root / "static" / "index.html").exists() or (root / "models" / "flood_model.joblib").exists():
+            return root
+    return candidates[0]
+
+
+def _resolve_asset_path(rel_path: str) -> Path:
+    for root in _candidate_roots():
+        candidate = root / rel_path
+        if candidate.exists():
+            return candidate
+    return BASE_DIR / rel_path
 
 
 BASE_DIR = _resolve_base_dir()
-DATA_RAW_DIR = BASE_DIR / "data" / "raw"
-DATA_PROCESSED_DIR = BASE_DIR / "data" / "processed"
-MODELS_DIR = BASE_DIR / "models"
-STATIC_DIR = BASE_DIR / "static"
-
-GEOJSON_PATH = DATA_RAW_DIR / "jakarta_kelurahan.geojson"
-MASTER_KEL_PATH = DATA_PROCESSED_DIR / "master_kelurahan_dki.csv"
-REALTIME_JSON_PATH = DATA_PROCESSED_DIR / "realtime_flood_prediction.json"
-MODEL_PATH = MODELS_DIR / "flood_model.joblib"
+GEOJSON_PATH = _resolve_asset_path("data/raw/jakarta_kelurahan.geojson")
+MASTER_KEL_PATH = _resolve_asset_path("data/processed/master_kelurahan_dki.csv")
+REALTIME_JSON_PATH = _resolve_asset_path("data/processed/realtime_flood_prediction.json")
+MODEL_PATH = _resolve_asset_path("models/flood_model.joblib")
+STATIC_DIR = _resolve_asset_path("static")
 
 RISK_LABEL_MAP = {0: "Aman", 1: "Waspada", 2: "Tinggi"}
 REGION_PREFIX_MAP = {
@@ -57,6 +79,7 @@ OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 _ASSET_LOCK = threading.Lock()
 _GEOJSON_CACHE: dict[str, Any] | None = None
 _MODEL_BUNDLE: dict[str, Any] | None = None
+_LAST_MODEL_ERROR: str | None = None
 _BASE_ROWS_CACHE: list[dict[str, Any]] | None = None
 _KECAMATAN_CACHE: list[dict[str, Any]] | None = None
 
@@ -151,15 +174,21 @@ def _save_realtime_records_to_disk(records: list[dict[str, Any]]) -> None:
 
 
 def _load_model_bundle() -> dict[str, Any]:
-    if not MODEL_PATH.exists():
-        raise FileNotFoundError(f"Model tidak ditemukan: {MODEL_PATH}")
-    bundle = joblib.load(MODEL_PATH)
+    global MODEL_PATH
+    model_path = MODEL_PATH if MODEL_PATH.exists() else _resolve_asset_path("models/flood_model.joblib")
+    if not model_path.exists():
+        searched = ", ".join(str(r / "models" / "flood_model.joblib") for r in _candidate_roots())
+        raise FileNotFoundError(f"Model tidak ditemukan (dicari di: {searched})")
+    MODEL_PATH = model_path
+    bundle = joblib.load(model_path, mmap_mode=None)
     model = bundle.get("model")
     if model is not None:
         if hasattr(model, "n_jobs"):
             model.n_jobs = 1
         if hasattr(model, "verbose"):
             model.verbose = 0
+        if hasattr(model, "_sample_weight"):
+            del model._sample_weight
     return bundle
 
 
@@ -265,8 +294,26 @@ def _fallback_predict_arrays(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     return preds, np.round(scores, 4)
 
 
+def _predict_model_probs(model: Any, X: pd.DataFrame) -> np.ndarray:
+    """Jalankan predict_proba single-thread, dengan fallback loop tree langsung jika joblib/MP bermasalah."""
+    try:
+        return np.asarray(model.predict_proba(X), dtype=np.float64)
+    except Exception as exc:
+        if hasattr(model, "estimators_") and hasattr(model, "_validate_X_predict"):
+            print("[jakflood] Direct tree fallback karena predict_proba gagal:", repr(exc))
+            X_val = model._validate_X_predict(X)
+            n_classes = int(getattr(model, "n_classes_", len(model.classes_)))
+            probs = np.zeros((X_val.shape[0], n_classes), dtype=np.float64)
+            for estimator in model.estimators_:
+                probs += estimator.predict_proba(X_val, check_input=False)
+            probs /= len(model.estimators_)
+            return probs
+        raise
+
+
 def _predict_arrays_with_fallback(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, bool]:
     """Jalankan inferensi RandomForest hemat memori (n_jobs=1), dengan fallback aman jika gagal."""
+    global _LAST_MODEL_ERROR
     try:
         model_bundle = _get_model_bundle()
         model = model_bundle["model"]
@@ -279,8 +326,7 @@ def _predict_arrays_with_fallback(df: pd.DataFrame) -> tuple[np.ndarray, np.ndar
                 df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0)
 
         X = df[features]
-        with joblib.parallel_backend("threading", n_jobs=1):
-            probs = model.predict_proba(X)
+        probs = _predict_model_probs(model, X)
 
         classes = np.asarray(model.classes_)
         preds = classes[np.argmax(probs, axis=1)].astype(int)
@@ -291,9 +337,12 @@ def _predict_arrays_with_fallback(df: pd.DataFrame) -> tuple[np.ndarray, np.ndar
         p1 = probs[:, idx_1] if idx_1 is not None else np.zeros(len(df))
         p2 = probs[:, idx_2] if idx_2 is not None else np.zeros(len(df))
         scores = np.round(np.clip(0.5 * p1 + 1.0 * p2, 0.0, 1.0), 4)
+        _LAST_MODEL_ERROR = None
         return preds, scores, False
     except Exception as exc:
+        _LAST_MODEL_ERROR = f"{type(exc).__name__}: {exc}"
         print("[jakflood] Fallback prediksi digunakan:", repr(exc))
+        traceback.print_exc()
         preds, scores = _fallback_predict_arrays(df)
         return preds, scores, True
 
@@ -657,6 +706,8 @@ def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: b
             "cache_ttl_seconds": CACHE_TTL_SECONDS,
             "summary": summary,
             "model_version": "RandomForest Baseline v1.1",
+            "used_fallback": bool(_LAST_MODEL_ERROR),
+            "fallback_reason": _LAST_MODEL_ERROR,
         },
         "features": merged_features,
     }
@@ -668,6 +719,25 @@ def serve_index() -> FileResponse:
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="static/index.html tidak ditemukan")
     return FileResponse(index_path)
+
+
+@app.get("/api/health")
+def health_check() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "python_version": sys.version.split()[0],
+        "versions": {
+            "scikit_learn": sklearn.__version__,
+            "numpy": np.__version__,
+            "joblib": joblib.__version__,
+            "pandas": pd.__version__,
+        },
+        "base_dir": str(BASE_DIR),
+        "model_path": str(MODEL_PATH),
+        "model_exists": MODEL_PATH.exists(),
+        "model_loaded": _MODEL_BUNDLE is not None,
+        "fallback_reason": _LAST_MODEL_ERROR,
+    }
 
 
 @app.get("/api/map-data")
@@ -746,6 +816,7 @@ def simulate_flood_risk(payload: SimulationRequest) -> dict[str, Any]:
         "mode": "simulation",
         "forecast_time": now_wib,
         "used_fallback": used_fallback,
+        "fallback_reason": _LAST_MODEL_ERROR if used_fallback else None,
         "inputs": {
             "precipitation": precip,
             "rain_sum_3h": rain_3h,
