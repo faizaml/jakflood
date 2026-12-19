@@ -20,6 +20,7 @@
     hasExplicitSelection: false,
     featuresByCode: new Map(),
     layersByCode: new Map(),
+    bmkgByCode: new Map(),
     allKelurahan: [],
     map: null,
     geoJsonLayer: null,
@@ -61,6 +62,9 @@
     detailElevation: document.getElementById("detailElevation"),
     detailArea: document.getElementById("detailArea"),
     detailCode: document.getElementById("detailCode"),
+    detailBmkgDesc: document.getElementById("detailBmkgDesc"),
+    detailBmkgTime: document.getElementById("detailBmkgTime"),
+    detailBmkgMeta: document.getElementById("detailBmkgMeta"),
     detailSummary: document.getElementById("detailSummary"),
     searchInput: document.getElementById("kelurahanSearch"),
     searchResults: document.getElementById("searchResults"),
@@ -513,6 +517,90 @@
     return `Kondisi curah hujan di ${props.name} (${region}) terpantau kondusif dan aman tanpa indikasi genangan berarti.`;
   }
 
+  function formatBmkgShortTime(localDatetime) {
+    if (!localDatetime || typeof localDatetime !== "string") return "";
+    const parts = localDatetime.trim().split(" ");
+    if (parts.length >= 2 && parts[1].length >= 5) {
+      return `${parts[1].slice(0, 5)} WIB`;
+    }
+    return localDatetime;
+  }
+
+  function cacheBmkgFromProps(props) {
+    if (!props || !props.code) return;
+    if (
+      props.bmkg_weather_desc !== undefined ||
+      props.bmkg_temp_c !== undefined ||
+      props.bmkg_precip !== undefined
+    ) {
+      if (
+        props.bmkg_weather_desc !== null ||
+        props.bmkg_temp_c !== null ||
+        props.bmkg_precip !== null
+      ) {
+        state.bmkgByCode.set(props.code, {
+          bmkg_weather_desc: props.bmkg_weather_desc ?? null,
+          bmkg_weather_code: props.bmkg_weather_code ?? null,
+          bmkg_temp_c: props.bmkg_temp_c ?? null,
+          bmkg_humidity: props.bmkg_humidity ?? null,
+          bmkg_precip: props.bmkg_precip ?? null,
+          bmkg_forecast_time: props.bmkg_forecast_time ?? null,
+          bmkg_analysis_date: props.bmkg_analysis_date ?? null,
+          bmkg_source_code: props.bmkg_source_code ?? null,
+        });
+      }
+    }
+  }
+
+  function renderBmkgComparison(props) {
+    if (!el.detailBmkgDesc || !el.detailBmkgTime || !el.detailBmkgMeta) return;
+
+    const hasInlineBmkg =
+      props.bmkg_weather_desc !== undefined &&
+      (props.bmkg_weather_desc !== null || props.bmkg_temp_c !== null || props.bmkg_precip !== null);
+    const bmkg = hasInlineBmkg ? props : state.bmkgByCode.get(props.code) || {};
+
+    const hasData = Boolean(
+      bmkg.bmkg_weather_desc ||
+        bmkg.bmkg_temp_c !== undefined && bmkg.bmkg_temp_c !== null ||
+        bmkg.bmkg_precip !== undefined && bmkg.bmkg_precip !== null
+    );
+
+    if (!hasData) {
+      el.detailBmkgDesc.textContent = "Belum tersedia (menggunakan Open-Meteo)";
+      el.detailBmkgTime.textContent = "Fallback";
+      el.detailBmkgMeta.textContent = "Sumber: BMKG Open Data";
+      return;
+    }
+
+    const segments = [];
+    if (bmkg.bmkg_weather_desc) segments.push(bmkg.bmkg_weather_desc);
+    if (bmkg.bmkg_temp_c !== null && bmkg.bmkg_temp_c !== undefined) {
+      segments.push(`${Number(bmkg.bmkg_temp_c).toFixed(0)}°C`);
+    }
+    if (bmkg.bmkg_humidity !== null && bmkg.bmkg_humidity !== undefined) {
+      segments.push(`RH ${Number(bmkg.bmkg_humidity).toFixed(0)}%`);
+    }
+    if (bmkg.bmkg_precip !== null && bmkg.bmkg_precip !== undefined) {
+      segments.push(`${Number(bmkg.bmkg_precip).toFixed(1)} mm`);
+    }
+
+    el.detailBmkgDesc.textContent = segments.join(" • ") || "Data tersedia";
+
+    const shortTime = formatBmkgShortTime(bmkg.bmkg_forecast_time);
+    if (state.mode === "simulation") {
+      el.detailBmkgTime.textContent = shortTime ? `Acuan ${shortTime}` : "Acuan Real-Time";
+    } else {
+      el.detailBmkgTime.textContent = shortTime || "Real-Time";
+    }
+
+    const refLabel = bmkg.bmkg_source_code ? `Titik ${bmkg.bmkg_source_code}` : "DKI Jakarta";
+    el.detailBmkgMeta.textContent =
+      state.mode === "simulation"
+        ? `BMKG Open Data (kondisi real-time) • ${refLabel}`
+        : `BMKG Open Data (pembanding Open-Meteo) • ${refLabel}`;
+  }
+
   function renderSelectedDetail(props) {
     if (!props) return;
     const level = Number(props.risk_level || 0);
@@ -550,6 +638,7 @@
       el.detailCode.textContent = props.code || "—";
     }
 
+    renderBmkgComparison(props);
     el.detailSummary.textContent = buildStatusSummary(props);
 
     renderTrendChart(props);
@@ -587,7 +676,7 @@
 
     const modeLabel = state.mode === "simulation" ? "Simulasi Skenario" : "Data Real-Time";
     el.footerMetaText.textContent =
-      `Versi Model: RandomForest Baseline v1.1  |  Total Wilayah: ${state.allKelurahan.length} Kelurahan  |  ${modeLabel}`;
+      `Versi Model: RandomForest Baseline v1.1  |  Total Wilayah: ${state.allKelurahan.length} Kelurahan  |  ${modeLabel}  |  Sumber: Open-Meteo & BMKG`;
   }
 
   function renderTrendChart(props) {
@@ -742,6 +831,7 @@
         const props = feature.properties;
         state.featuresByCode.set(props.code, props);
         state.layersByCode.set(props.code, layer);
+        cacheBmkgFromProps(props);
         state.allKelurahan.push(props);
 
         layer.bindTooltip(
@@ -800,6 +890,7 @@
       const props = feat.properties;
       if (!props || !props.code) continue;
       state.featuresByCode.set(props.code, props);
+      cacheBmkgFromProps(props);
       const layer = state.layersByCode.get(props.code);
       if (layer) {
         if (layer.feature) {

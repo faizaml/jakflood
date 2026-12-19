@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from datetime import datetime, timedelta, timezone
 import json
@@ -76,6 +77,12 @@ WIB_TZ = timezone(timedelta(hours=7))
 CACHE_TTL_SECONDS = 600  # 10 menit
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
 
+BMKG_WEATHER_URL = "https://www.bmkg.go.id/publik/cuaca/{code}"
+BMKG_CACHE_TTL_SECONDS = 2700  # 45 menit (BMKG diperbarui 2x sehari)
+BMKG_MIN_COOLDOWN_SECONDS = 65  # Jaga aman di bawah limit 60 req/menit per IP
+BMKG_REQUEST_TIMEOUT_SECONDS = 4.5
+BMKG_MAX_WORKERS = 8
+
 _ASSET_LOCK = threading.Lock()
 _GEOJSON_CACHE: dict[str, Any] | None = None
 _MODEL_BUNDLE: dict[str, Any] | None = None
@@ -86,6 +93,12 @@ _KECAMATAN_CACHE: list[dict[str, Any]] | None = None
 _RAINFALL_CACHE_LOCK = threading.Lock()
 _RAINFALL_MAP_CACHE: dict[str, dict[str, float]] | None = None
 _RAINFALL_CACHE_TS: float = 0.0
+
+_BMKG_CACHE_LOCK = threading.Lock()
+_BMKG_MAP_CACHE: dict[str, dict[str, Any]] | None = None
+_BMKG_CACHE_TS: float = 0.0
+_BMKG_LAST_ATTEMPT_TS: float = 0.0
+_BMKG_STATIONS_COUNT: int = 0
 
 _CACHE_LOCK = threading.Lock()
 _REALTIME_RECORDS_CACHE: list[dict[str, Any]] | None = None
@@ -389,22 +402,30 @@ def _get_kecamatan_points() -> list[dict[str, Any]]:
             return _KECAMATAN_CACHE
 
     base_rows = _get_base_kelurahan_rows()
-    grouped: dict[str, list[tuple[float, float]]] = {}
+    grouped: dict[str, list[dict[str, Any]]] = {}
     for row in base_rows:
-        parts = str(row["code"]).split(".")
-        kec_code = ".".join(parts[:3]) if len(parts) >= 3 else str(row["code"])
+        code = str(row["code"]).strip()
+        parts = code.split(".")
+        kec_code = ".".join(parts[:3]) if len(parts) >= 3 else code
         grouped.setdefault(kec_code, []).append(
-            (float(row["centroid_lat"]), float(row["centroid_lng"]))
+            {
+                "code": code,
+                "lat": float(row["centroid_lat"]),
+                "lng": float(row["centroid_lng"]),
+            }
         )
 
-    points = [
-        {
-            "kec_code": kec_code,
-            "lat": sum(c[0] for c in coords) / len(coords),
-            "lng": sum(c[1] for c in coords) / len(coords),
-        }
-        for kec_code, coords in sorted(grouped.items())
-    ]
+    points = []
+    for kec_code, items in sorted(grouped.items()):
+        sorted_items = sorted(items, key=lambda item: item["code"])
+        points.append(
+            {
+                "kec_code": kec_code,
+                "rep_code": sorted_items[0]["code"],
+                "lat": sum(item["lat"] for item in sorted_items) / len(sorted_items),
+                "lng": sum(item["lng"] for item in sorted_items) / len(sorted_items),
+            }
+        )
 
     with _ASSET_LOCK:
         if _KECAMATAN_CACHE is None and points:
@@ -519,6 +540,203 @@ def fetch_latest_rainfall_dki(force_refresh: bool = False) -> dict[str, dict[str
         _RAINFALL_CACHE_TS = time.time()
 
     return rainfall_by_code
+
+
+def _safe_optional_float(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+        return round(parsed, 2) if np.isfinite(parsed) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_optional_int(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_bmkg_slot_utc(slot: dict[str, Any]) -> datetime | None:
+    raw_iso = str(slot.get("datetime") or "").strip()
+    if raw_iso:
+        try:
+            dt = datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+
+    raw_utc = str(slot.get("utc_datetime") or "").strip()
+    if raw_utc:
+        try:
+            return datetime.strptime(raw_utc, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+
+    raw_local = str(slot.get("local_datetime") or "").strip()
+    if raw_local:
+        try:
+            return (
+                datetime.strptime(raw_local, "%Y-%m-%d %H:%M:%S")
+                .replace(tzinfo=WIB_TZ)
+                .astimezone(timezone.utc)
+            )
+        except ValueError:
+            pass
+
+    return None
+
+
+def _pick_bmkg_slot(cuaca_days: Any, now_utc: datetime) -> dict[str, Any] | None:
+    if not isinstance(cuaca_days, list):
+        return None
+
+    candidates: list[tuple[float, dict[str, Any]]] = []
+    fallback_slot: dict[str, Any] | None = None
+
+    for day_slots in cuaca_days:
+        if not isinstance(day_slots, list):
+            continue
+        for slot in day_slots:
+            if not isinstance(slot, dict):
+                continue
+            if fallback_slot is None:
+                fallback_slot = slot
+            slot_dt = _parse_bmkg_slot_utc(slot)
+            if slot_dt is None:
+                continue
+            diff_sec = abs((slot_dt - now_utc).total_seconds())
+            candidates.append((diff_sec, slot))
+
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        return candidates[0][1]
+    return fallback_slot
+
+
+def _extract_bmkg_metrics(payload: dict[str, Any], rep_code: str, now_utc: datetime) -> dict[str, Any] | None:
+    data_list = payload.get("data")
+    if not isinstance(data_list, list) or not data_list:
+        return None
+
+    first_entry = data_list[0] if isinstance(data_list[0], dict) else {}
+    slot = _pick_bmkg_slot(first_entry.get("cuaca"), now_utc)
+    if not slot:
+        return None
+
+    desc = str(slot.get("weather_desc") or "").strip() or None
+    weather_code = _safe_optional_int(slot.get("weather"))
+    temp_c = _safe_optional_float(slot.get("t"))
+    humidity = _safe_optional_float(slot.get("hu"))
+    precip = _safe_optional_float(slot.get("tp"))
+    local_dt = str(slot.get("local_datetime") or "").strip() or None
+    analysis_date = str(slot.get("analysis_date") or "").strip() or None
+
+    if desc is None and temp_c is None and humidity is None and precip is None:
+        return None
+
+    return {
+        "bmkg_weather_desc": desc,
+        "bmkg_weather_code": weather_code,
+        "bmkg_temp_c": temp_c,
+        "bmkg_humidity": humidity,
+        "bmkg_precip": precip,
+        "bmkg_forecast_time": local_dt,
+        "bmkg_analysis_date": analysis_date,
+        "bmkg_source_code": rep_code,
+    }
+
+
+def _fetch_single_bmkg(pt: dict[str, Any], now_utc: datetime) -> tuple[float, float, dict[str, Any]]:
+    rep_code = str(pt["rep_code"])
+    url = BMKG_WEATHER_URL.format(code=rep_code)
+    req = Request(
+        url,
+        headers={
+            "User-Agent": "jakflood-app/1.3",
+            "Accept": "application/json",
+        },
+    )
+    with urlopen(req, timeout=BMKG_REQUEST_TIMEOUT_SECONDS) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    metrics = _extract_bmkg_metrics(payload, rep_code=rep_code, now_utc=now_utc)
+    if not metrics:
+        raise ValueError(f"Payload BMKG kosong/tidak valid untuk {rep_code}")
+    return float(pt["lat"]), float(pt["lng"]), metrics
+
+
+def fetch_latest_bmkg_dki(force_refresh: bool = False) -> tuple[dict[str, dict[str, Any]], int]:
+    """Ambil pembanding cuaca resmi BMKG per kecamatan (~44 titik) dengan cache 45 menit & fallback aman."""
+    global _BMKG_MAP_CACHE, _BMKG_CACHE_TS, _BMKG_LAST_ATTEMPT_TS, _BMKG_STATIONS_COUNT
+
+    now_ts = time.time()
+    with _BMKG_CACHE_LOCK:
+        if _BMKG_MAP_CACHE is not None:
+            cache_fresh = (now_ts - _BMKG_CACHE_TS) < BMKG_CACHE_TTL_SECONDS
+            cooldown_active = (now_ts - _BMKG_LAST_ATTEMPT_TS) < BMKG_MIN_COOLDOWN_SECONDS
+            if (not force_refresh and cache_fresh) or cooldown_active:
+                return {k: dict(v) for k, v in _BMKG_MAP_CACHE.items()}, _BMKG_STATIONS_COUNT
+        elif (now_ts - _BMKG_LAST_ATTEMPT_TS) < BMKG_MIN_COOLDOWN_SECONDS:
+            return {}, 0
+
+        # Catat waktu percobaan sebelum fetch agar request beruntun tetap di bawah limit 60 req/menit
+        _BMKG_LAST_ATTEMPT_TS = now_ts
+
+    kec_points = _get_kecamatan_points()
+    base_rows = _get_base_kelurahan_rows()
+    if not kec_points or not base_rows:
+        return {}, 0
+
+    now_utc = datetime.now(timezone.utc)
+    succeeded_points: list[tuple[float, float, dict[str, Any]]] = []
+    failed_count = 0
+    first_error: str | None = None
+
+    with ThreadPoolExecutor(max_workers=BMKG_MAX_WORKERS) as executor:
+        futures = [executor.submit(_fetch_single_bmkg, pt, now_utc) for pt in kec_points]
+        for fut in as_completed(futures):
+            try:
+                succeeded_points.append(fut.result())
+            except Exception as exc:
+                failed_count += 1
+                if first_error is None:
+                    first_error = repr(exc)
+
+    if failed_count > 0:
+        print(
+            f"[jakflood] Fetch BMKG Open Data: {len(succeeded_points)}/{len(kec_points)} kecamatan berhasil, "
+            f"{failed_count} gagal ({first_error})."
+        )
+
+    if not succeeded_points:
+        with _BMKG_CACHE_LOCK:
+            if _BMKG_MAP_CACHE is not None:
+                return {k: dict(v) for k, v in _BMKG_MAP_CACHE.items()}, _BMKG_STATIONS_COUNT
+        return {}, 0
+
+    kel_lats = np.array([float(r["centroid_lat"]) for r in base_rows], dtype=float)[:, None]
+    kel_lngs = np.array([float(r["centroid_lng"]) for r in base_rows], dtype=float)[:, None]
+    kec_lats = np.array([pt[0] for pt in succeeded_points], dtype=float)[None, :]
+    kec_lngs = np.array([pt[1] for pt in succeeded_points], dtype=float)[None, :]
+
+    nearest_idx = np.argmin((kel_lats - kec_lats) ** 2 + (kel_lngs - kec_lngs) ** 2, axis=1)
+
+    bmkg_by_code: dict[str, dict[str, Any]] = {}
+    for i, row in enumerate(base_rows):
+        bmkg_by_code[row["code"]] = dict(succeeded_points[int(nearest_idx[i])][2])
+
+    stations_count = len(succeeded_points)
+    with _BMKG_CACHE_LOCK:
+        _BMKG_MAP_CACHE = {k: dict(v) for k, v in bmkg_by_code.items()}
+        _BMKG_CACHE_TS = time.time()
+        _BMKG_STATIONS_COUNT = stations_count
+
+    return bmkg_by_code, stations_count
 
 
 def _predict_records_from_rainfall(
@@ -646,9 +864,19 @@ def _compute_summary(records: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
-def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: bool) -> dict[str, Any]:
+def _build_map_payload(
+    realtime_records: list[dict[str, Any]],
+    live_refreshed: bool,
+    force_bmkg_refresh: bool = False,
+) -> dict[str, Any]:
     pred_by_code = {str(item["code"]): item for item in realtime_records}
     base_by_code = {str(row["code"]): row for row in _get_base_kelurahan_rows()}
+    try:
+        bmkg_by_code, bmkg_stations_count = fetch_latest_bmkg_dki(force_refresh=force_bmkg_refresh)
+    except Exception as exc:
+        print("[jakflood] Pembanding BMKG gagal, lanjut dengan Open-Meteo:", repr(exc))
+        bmkg_by_code, bmkg_stations_count = {}, 0
+
     merged_features: list[dict[str, Any]] = []
     forecast_time = ""
 
@@ -657,6 +885,7 @@ def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: b
         code = str(props.get("code", ""))
         pred = pred_by_code.get(code, {})
         base = base_by_code.get(code, {})
+        bmkg = bmkg_by_code.get(code, {})
 
         if not forecast_time and pred.get("forecast_time"):
             forecast_time = str(pred["forecast_time"])
@@ -685,6 +914,14 @@ def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: b
             "risk_level": risk_level,
             "risk_label": str(pred.get("risk_label", RISK_LABEL_MAP.get(risk_level, "Aman"))),
             "risk_score": round(float(pred.get("risk_score", 0.0)), 4),
+            "bmkg_weather_desc": bmkg.get("bmkg_weather_desc"),
+            "bmkg_weather_code": bmkg.get("bmkg_weather_code"),
+            "bmkg_temp_c": bmkg.get("bmkg_temp_c"),
+            "bmkg_humidity": bmkg.get("bmkg_humidity"),
+            "bmkg_precip": bmkg.get("bmkg_precip"),
+            "bmkg_forecast_time": bmkg.get("bmkg_forecast_time"),
+            "bmkg_analysis_date": bmkg.get("bmkg_analysis_date"),
+            "bmkg_source_code": bmkg.get("bmkg_source_code"),
         }
 
         merged_features.append(
@@ -704,6 +941,9 @@ def _build_map_payload(realtime_records: list[dict[str, Any]], live_refreshed: b
             "forecast_time": forecast_time or _LAST_UPDATED_LABEL,
             "live_refreshed": live_refreshed,
             "cache_ttl_seconds": CACHE_TTL_SECONDS,
+            "bmkg_available": bool(bmkg_by_code),
+            "bmkg_cache_ttl_seconds": BMKG_CACHE_TTL_SECONDS,
+            "bmkg_stations_count": bmkg_stations_count,
             "summary": summary,
             "model_version": "RandomForest Baseline v1.1",
             "used_fallback": bool(_LAST_MODEL_ERROR),
@@ -736,6 +976,8 @@ def health_check() -> dict[str, Any]:
         "model_path": str(MODEL_PATH),
         "model_exists": MODEL_PATH.exists(),
         "model_loaded": _MODEL_BUNDLE is not None,
+        "bmkg_cached": _BMKG_MAP_CACHE is not None,
+        "bmkg_stations_count": _BMKG_STATIONS_COUNT,
         "fallback_reason": _LAST_MODEL_ERROR,
     }
 
@@ -743,13 +985,13 @@ def health_check() -> dict[str, Any]:
 @app.get("/api/map-data")
 def get_map_data() -> dict[str, Any]:
     records, live_refreshed = _get_or_refresh_realtime_records(force_refresh=False)
-    return _build_map_payload(records, live_refreshed=live_refreshed)
+    return _build_map_payload(records, live_refreshed=live_refreshed, force_bmkg_refresh=False)
 
 
 @app.post("/api/refresh-realtime")
 def refresh_realtime_data() -> dict[str, Any]:
     records, live_refreshed = _get_or_refresh_realtime_records(force_refresh=True)
-    return _build_map_payload(records, live_refreshed=live_refreshed)
+    return _build_map_payload(records, live_refreshed=live_refreshed, force_bmkg_refresh=True)
 
 
 @app.post("/api/simulate")

@@ -997,6 +997,62 @@ html[data-theme="sunny"] .risk-pill.is-high {
   font-size: 0.76rem;
 }
 
+/* Official BMKG Weather Comparison Card */
+.bmkg-compare-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--glass-inset);
+  border: 1px solid var(--glass-border);
+  border-left: 2.5px solid var(--accent-blue);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bmkg-compare-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bmkg-compare-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--accent-blue);
+  letter-spacing: 0.01em;
+}
+
+html[data-theme="sunny"] .bmkg-compare-title {
+  color: var(--accent-blue-strong);
+}
+
+.bmkg-compare-badge {
+  font-size: 0.67rem;
+  font-weight: 500;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--glass-border);
+  background: var(--glass-inset);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.bmkg-compare-main {
+  margin: 0;
+  font-size: 0.87rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.bmkg-compare-meta {
+  margin: 0;
+  font-size: 0.71rem;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
 .detail-summary {
   margin: auto 0 0;
   padding: 12px;

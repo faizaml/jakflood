@@ -264,6 +264,15 @@
             </div>
           </div>
 
+          <article class="bmkg-compare-card" aria-label="Pembanding cuaca resmi BMKG">
+            <header class="bmkg-compare-header">
+              <span class="bmkg-compare-title">Pembanding Resmi BMKG</span>
+              <span class="bmkg-compare-badge tabular-nums" id="detailBmkgTime">Real-Time</span>
+            </header>
+            <p class="bmkg-compare-main tabular-nums" id="detailBmkgDesc">Memuat prakiraan BMKG...</p>
+            <p class="bmkg-compare-meta tabular-nums" id="detailBmkgMeta">Sumber: BMKG Open Data</p>
+          </article>
+
           <p class="detail-summary" id="detailSummary">
             Memuat ringkasan kondisi curah hujan dan prediksi risiko kelurahan...
           </p>
@@ -504,7 +513,11 @@
           <ul class="source-list">
             <li>
               <strong>Open-Meteo API</strong>
-              <span>Prakiraan cuaca &amp; presipitasi jam-an real-time per titik grid DKI Jakarta</span>
+              <span>Prakiraan cuaca &amp; presipitasi jam-an real-time per titik kecamatan DKI Jakarta (input fitur model AI)</span>
+            </li>
+            <li>
+              <strong>BMKG (Badan Meteorologi, Klimatologi, dan Geofisika)</strong>
+              <span>Prakiraan cuaca resmi per wilayah kelurahan/kecamatan via BMKG Open Data sebagai pembanding real-time</span>
             </li>
             <li>
               <strong>Badan Pusat Statistik / Pemprov DKI</strong>
@@ -540,7 +553,7 @@
         <span id="weatherStatusText" class="tabular-nums">Memuat kondisi cuaca...</span>
       </div>
       <div class="footer-meta tabular-nums" id="footerMetaText">
-        Versi Model: RandomForest Baseline v1.1 &nbsp;|&nbsp; Total Wilayah: 267 Kelurahan &nbsp;|&nbsp; Data Real-Time
+        Versi Model: RandomForest Baseline v1.1 &nbsp;|&nbsp; Total Wilayah: 267 Kelurahan &nbsp;|&nbsp; Sumber: Open-Meteo &amp; BMKG
       </div>
     </footer>
   </div>
