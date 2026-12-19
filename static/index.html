@@ -264,10 +264,13 @@
             </div>
           </div>
 
-          <article class="bmkg-compare-card" aria-label="Pembanding cuaca resmi BMKG">
+          <article class="bmkg-compare-card" id="detailBmkgCard" aria-label="Pembanding cuaca resmi BMKG">
             <header class="bmkg-compare-header">
               <span class="bmkg-compare-title">Pembanding Resmi BMKG</span>
-              <span class="bmkg-compare-badge tabular-nums" id="detailBmkgTime">Real-Time</span>
+              <div class="bmkg-compare-badges">
+                <span class="bmkg-source-badge tabular-nums" id="detailRainSource">Open-Meteo</span>
+                <span class="bmkg-compare-badge tabular-nums" id="detailBmkgTime">Real-Time</span>
+              </div>
             </header>
             <p class="bmkg-compare-main tabular-nums" id="detailBmkgDesc">Memuat prakiraan BMKG...</p>
             <p class="bmkg-compare-meta tabular-nums" id="detailBmkgMeta">Sumber: BMKG Open Data</p>

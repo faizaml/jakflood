@@ -1014,6 +1014,7 @@ html[data-theme="sunny"] .risk-pill.is-high {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .bmkg-compare-title {
@@ -1027,15 +1028,44 @@ html[data-theme="sunny"] .bmkg-compare-title {
   color: var(--accent-blue-strong);
 }
 
-.bmkg-compare-badge {
-  font-size: 0.67rem;
-  font-weight: 500;
+.bmkg-compare-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.bmkg-compare-badge,
+.bmkg-source-badge {
+  font-size: 0.66rem;
+  font-weight: 600;
   padding: 2px 7px;
   border-radius: 999px;
   border: 1px solid var(--glass-border);
   background: var(--glass-inset);
   color: var(--text-secondary);
   white-space: nowrap;
+}
+
+.bmkg-source-badge.is-blended {
+  background: rgba(99, 184, 213, 0.18);
+  border-color: rgba(99, 184, 213, 0.5);
+  color: var(--accent-blue);
+}
+
+.bmkg-compare-card.is-blended {
+  border-left-color: #38bdf8;
+  background: rgba(49, 86, 106, 0.24);
+}
+
+html[data-theme="sunny"] .bmkg-source-badge.is-blended {
+  background: rgba(37, 99, 235, 0.12);
+  border-color: rgba(37, 99, 235, 0.35);
+  color: var(--accent-blue-strong);
+}
+
+html[data-theme="sunny"] .bmkg-compare-card.is-blended {
+  background: rgba(219, 234, 254, 0.55);
 }
 
 .bmkg-compare-main {

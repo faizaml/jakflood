@@ -62,6 +62,8 @@
     detailElevation: document.getElementById("detailElevation"),
     detailArea: document.getElementById("detailArea"),
     detailCode: document.getElementById("detailCode"),
+    detailBmkgCard: document.getElementById("detailBmkgCard"),
+    detailRainSource: document.getElementById("detailRainSource"),
     detailBmkgDesc: document.getElementById("detailBmkgDesc"),
     detailBmkgTime: document.getElementById("detailBmkgTime"),
     detailBmkgMeta: document.getElementById("detailBmkgMeta"),
@@ -504,15 +506,19 @@
     const region = props.region || "DKI Jakarta";
     const rain24 = Number(props.rain_sum_24h || 0);
     const rain1 = Number(props.precipitation || 0);
+    const blendedSuffix =
+      state.mode === "realtime" && props.rain_source === "open-meteo+bmkg" && props.bmkg_weather_desc
+        ? ` Estimasi hujan turut diperkuat oleh laporan BMKG (${props.bmkg_weather_desc}).`
+        : "";
 
     if (level === 2) {
-      return `Intensitas hujan di ${region} tergolong sangat tinggi (${rain1.toFixed(1)} mm/jam, ${rain24.toFixed(1)} mm/24 jam). Model memprediksi potensi genangan parah dan risiko banjir.`;
+      return `Intensitas hujan di ${region} tergolong sangat tinggi (${rain1.toFixed(1)} mm/jam, ${rain24.toFixed(1)} mm/24 jam). Model memprediksi potensi genangan parah dan risiko banjir.${blendedSuffix}`;
     }
     if (level === 1) {
-      return `Akumulasi hujan di ${region} meningkat (${rain24.toFixed(1)} mm dalam 24 jam). Waspadai potensi genangan lokal pada titik drainase rawan.`;
+      return `Akumulasi hujan di ${region} meningkat (${rain24.toFixed(1)} mm dalam 24 jam). Waspadai potensi genangan lokal pada titik drainase rawan.${blendedSuffix}`;
     }
     if (rain1 >= 0.5) {
-      return `Hujan ringan terpantau di ${props.name} (${rain1.toFixed(1)} mm/jam). Tingkat kerawanan masih berada pada kategori aman.`;
+      return `Hujan ringan terpantau di ${props.name} (${rain1.toFixed(1)} mm/jam). Tingkat kerawanan masih berada pada kategori aman.${blendedSuffix}`;
     }
     return `Kondisi curah hujan di ${props.name} (${region}) terpantau kondusif dan aman tanpa indikasi genangan berarti.`;
   }
@@ -555,6 +561,21 @@
   function renderBmkgComparison(props) {
     if (!el.detailBmkgDesc || !el.detailBmkgTime || !el.detailBmkgMeta) return;
 
+    const isSim = state.mode === "simulation";
+    const isBlended = !isSim && props.rain_source === "open-meteo+bmkg";
+
+    if (el.detailRainSource) {
+      el.detailRainSource.textContent = isSim
+        ? "Simulasi"
+        : isBlended
+          ? "Open-Meteo + BMKG"
+          : "Open-Meteo";
+      el.detailRainSource.classList.toggle("is-blended", isBlended);
+    }
+    if (el.detailBmkgCard) {
+      el.detailBmkgCard.classList.toggle("is-blended", isBlended);
+    }
+
     const hasInlineBmkg =
       props.bmkg_weather_desc !== undefined &&
       (props.bmkg_weather_desc !== null || props.bmkg_temp_c !== null || props.bmkg_precip !== null);
@@ -569,7 +590,9 @@
     if (!hasData) {
       el.detailBmkgDesc.textContent = "Belum tersedia (menggunakan Open-Meteo)";
       el.detailBmkgTime.textContent = "Fallback";
-      el.detailBmkgMeta.textContent = "Sumber: BMKG Open Data";
+      el.detailBmkgMeta.textContent = isSim
+        ? "Sumber hujan aktif: Simulasi Skenario • BMKG belum tersedia"
+        : "Sumber hujan aktif: Open-Meteo • BMKG belum tersedia";
       return;
     }
 
@@ -588,17 +611,21 @@
     el.detailBmkgDesc.textContent = segments.join(" • ") || "Data tersedia";
 
     const shortTime = formatBmkgShortTime(bmkg.bmkg_forecast_time);
-    if (state.mode === "simulation") {
+    if (isSim) {
       el.detailBmkgTime.textContent = shortTime ? `Acuan ${shortTime}` : "Acuan Real-Time";
     } else {
       el.detailBmkgTime.textContent = shortTime || "Real-Time";
     }
 
     const refLabel = bmkg.bmkg_source_code ? `Titik ${bmkg.bmkg_source_code}` : "DKI Jakarta";
-    el.detailBmkgMeta.textContent =
-      state.mode === "simulation"
-        ? `BMKG Open Data (kondisi real-time) • ${refLabel}`
-        : `BMKG Open Data (pembanding Open-Meteo) • ${refLabel}`;
+    if (isSim) {
+      el.detailBmkgMeta.textContent = `BMKG Open Data (kondisi real-time) • ${refLabel}`;
+    } else if (isBlended) {
+      const omBase = Number(props.open_meteo_precip ?? 0).toFixed(1);
+      el.detailBmkgMeta.textContent = `Open-Meteo asli: ${omBase} mm/j → diperkuat BMKG • ${refLabel}`;
+    } else {
+      el.detailBmkgMeta.textContent = `Sumber hujan aktif: Open-Meteo • Pembanding ${refLabel}`;
+    }
   }
 
   function renderSelectedDetail(props) {

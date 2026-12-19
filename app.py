@@ -739,33 +739,98 @@ def fetch_latest_bmkg_dki(force_refresh: bool = False) -> tuple[dict[str, dict[s
     return bmkg_by_code, stations_count
 
 
+def _bmkg_conservative_floor(bmkg_info: dict[str, Any] | None) -> float | None:
+    """Hitung batas bawah curah hujan konservatif (mm/jam) dari laporan resmi BMKG."""
+    if not bmkg_info:
+        return None
+
+    floors: list[float] = []
+    bmkg_precip = _safe_optional_float(bmkg_info.get("bmkg_precip"))
+    if bmkg_precip is not None and bmkg_precip > 0.0:
+        floors.append(bmkg_precip)
+
+    desc = str(bmkg_info.get("bmkg_weather_desc") or "").strip().lower()
+    wcode = _safe_optional_int(bmkg_info.get("bmkg_weather_code"))
+
+    if "sangat lebat" in desc or "ekstrem" in desc:
+        floors.append(18.0)
+    elif "hujan lebat" in desc or "hujan petir" in desc:
+        floors.append(12.0)
+    elif "petir" in desc or wcode in (95, 97):
+        floors.append(10.0)
+    elif "hujan sedang" in desc or wcode == 63:
+        floors.append(6.0)
+
+    return max(floors) if floors else None
+
+
+def _blend_open_meteo_with_bmkg(
+    rain_info: dict[str, float],
+    bmkg_info: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Gabungkan curah hujan Open-Meteo dengan sinyal hujan/petir BMKG secara konservatif."""
+    om_precip = round(max(0.0, float(rain_info.get("precipitation", 0.0))), 2)
+    om_rain = round(max(0.0, float(rain_info.get("rain", om_precip))), 2)
+    om_3h = round(max(0.0, float(rain_info.get("rain_sum_3h", om_precip))), 2)
+    om_6h = round(max(0.0, float(rain_info.get("rain_sum_6h", om_3h))), 2)
+    om_24h = round(max(0.0, float(rain_info.get("rain_sum_24h", om_6h))), 2)
+
+    bmkg_floor = _bmkg_conservative_floor(bmkg_info)
+    if bmkg_floor is not None and bmkg_floor > om_precip:
+        blended_precip = round(max(om_precip, bmkg_floor), 2)
+        blended_rain = round(max(om_rain, blended_precip), 2)
+        delta_1h = max(0.0, blended_precip - om_precip)
+
+        if blended_precip >= 18.0:
+            mult_3h, mult_6h, mult_24h = 1.8, 2.3, 3.2
+        else:
+            mult_3h, mult_6h, mult_24h = 1.5, 1.8, 2.2
+
+        blended_3h = round(max(blended_precip, om_3h + delta_1h * mult_3h), 2)
+        blended_6h = round(max(blended_3h, om_6h + delta_1h * mult_6h), 2)
+        blended_24h = round(max(blended_6h, om_24h + delta_1h * mult_24h), 2)
+        return {
+            "precipitation": blended_precip,
+            "rain": blended_rain,
+            "rain_sum_3h": blended_3h,
+            "rain_sum_6h": blended_6h,
+            "rain_sum_24h": blended_24h,
+            "open_meteo_precip": om_precip,
+            "rain_source": "open-meteo+bmkg",
+        }
+
+    return {
+        "precipitation": om_precip,
+        "rain": om_rain,
+        "rain_sum_3h": om_3h,
+        "rain_sum_6h": om_6h,
+        "rain_sum_24h": om_24h,
+        "open_meteo_precip": om_precip,
+        "rain_source": "open-meteo",
+    }
+
+
 def _predict_records_from_rainfall(
     rainfall_by_code: dict[str, dict[str, float]],
     forecast_time_str: str,
+    bmkg_by_code: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     base_rows = _get_base_kelurahan_rows()
     if not base_rows:
         return []
 
+    bmkg_lookup = bmkg_by_code or {}
     rows: list[dict[str, Any]] = []
     for base in base_rows:
         code = base["code"]
         rain_info = rainfall_by_code.get(code, {})
-        precip = round(float(rain_info.get("precipitation", 0.0)), 2)
-        rain_val = round(float(rain_info.get("rain", precip)), 2)
-        rain_3h = round(float(rain_info.get("rain_sum_3h", precip)), 2)
-        rain_6h = round(float(rain_info.get("rain_sum_6h", rain_3h)), 2)
-        rain_24h = round(float(rain_info.get("rain_sum_24h", rain_6h)), 2)
+        blended = _blend_open_meteo_with_bmkg(rain_info, bmkg_lookup.get(code))
 
         rows.append(
             {
                 **base,
                 "forecast_time": forecast_time_str,
-                "precipitation": precip,
-                "rain": rain_val,
-                "rain_sum_3h": rain_3h,
-                "rain_sum_6h": rain_6h,
-                "rain_sum_24h": rain_24h,
+                **blended,
             }
         )
 
@@ -805,8 +870,19 @@ def _get_or_refresh_realtime_records(force_refresh: bool = False) -> tuple[list[
 
         try:
             rainfall_map = fetch_latest_rainfall_dki(force_refresh=force_refresh)
+            bmkg_map: dict[str, dict[str, Any]] = {}
+            try:
+                bmkg_map, _ = fetch_latest_bmkg_dki(force_refresh=force_refresh)
+            except Exception as bmkg_exc:
+                print("[jakflood] BMKG saat blending gagal, lanjut murni Open-Meteo:", repr(bmkg_exc))
+                bmkg_map = {}
+
             now_str = _now_wib_str()
-            records = _predict_records_from_rainfall(rainfall_map, now_str)
+            records = _predict_records_from_rainfall(
+                rainfall_map,
+                now_str,
+                bmkg_by_code=bmkg_map,
+            )
             if records:
                 refreshed_live = True
                 _save_realtime_records_to_disk(records)
@@ -908,6 +984,11 @@ def _build_map_payload(
             "is_island": _safe_int(pred.get("is_island", base.get("is_island")), 1 if code.startswith("31.01") else 0),
             "forecast_time": str(pred.get("forecast_time", "")),
             "precipitation": round(float(pred.get("precipitation", 0.0)), 2),
+            "open_meteo_precip": round(
+                float(pred.get("open_meteo_precip", pred.get("precipitation", 0.0))),
+                2,
+            ),
+            "rain_source": str(pred.get("rain_source") or "open-meteo"),
             "rain_sum_3h": round(float(pred.get("rain_sum_3h", 0.0)), 2),
             "rain_sum_6h": round(float(pred.get("rain_sum_6h", 0.0)), 2),
             "rain_sum_24h": round(float(pred.get("rain_sum_24h", 0.0)), 2),
@@ -933,6 +1014,9 @@ def _build_map_payload(
         )
 
     summary = _compute_summary([f["properties"] for f in merged_features])
+    blended_count = sum(
+        1 for f in merged_features if f["properties"].get("rain_source") == "open-meteo+bmkg"
+    )
 
     return {
         "type": "FeatureCollection",
@@ -944,6 +1028,7 @@ def _build_map_payload(
             "bmkg_available": bool(bmkg_by_code),
             "bmkg_cache_ttl_seconds": BMKG_CACHE_TTL_SECONDS,
             "bmkg_stations_count": bmkg_stations_count,
+            "blended_kelurahan_count": blended_count,
             "summary": summary,
             "model_version": "RandomForest Baseline v1.1",
             "used_fallback": bool(_LAST_MODEL_ERROR),
@@ -991,7 +1076,7 @@ def get_map_data() -> dict[str, Any]:
 @app.post("/api/refresh-realtime")
 def refresh_realtime_data() -> dict[str, Any]:
     records, live_refreshed = _get_or_refresh_realtime_records(force_refresh=True)
-    return _build_map_payload(records, live_refreshed=live_refreshed, force_bmkg_refresh=True)
+    return _build_map_payload(records, live_refreshed=live_refreshed, force_bmkg_refresh=False)
 
 
 @app.post("/api/simulate")
